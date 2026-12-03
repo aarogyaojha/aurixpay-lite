@@ -30,3 +30,33 @@ Set up the `aurixpay-lite` monorepo folder layout, `.gitignore`, `.env.example`,
   - `docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U aurixpay -d account_db < services/account-service/migrations/000001_init.up.sql` -> created all 5 tables, 3 indexes, and table/column comments cleanly.
   - `docker compose exec -T postgres psql -U aurixpay -d account_db -c "\dt" -c "\d accounts" -c "\d outbox_events" -c "\dt+" -c "\d+ transactions"` -> verified 5 tables (`accounts`, `beneficiaries`, `outbox_events`, `transactions`, `users`), `accounts.balance` `CHECK (balance >= 0)`, `outbox_events` partial index `WHERE published_at IS NULL`, table descriptions via `\dt+`, and column comments on `transactions` via `\d+ transactions`.
   - `docker compose down -v && rm -f .env` -> removed containers, network, `aurixpay_postgres_data` volume, and temporary `.env`.
+
+## Step 2: `account-service` Foundation and Authentication
+
+### Summary
+
+Built the layered `account-service` Go foundation (`config`, `platform`, `auth`, `httpx`, `user`), embedded startup SQL migrations, graceful HTTP server (`cmd/server`), and idempotent database seeder (`cmd/seed`). Added multi-stage `Dockerfile` and `account-service` Compose integration (`64m` memory limit), unit/handler tests using stdlib `testing` and `httptest`, and updated project docs.
+
+### Details
+
+- **Config and platform (`internal/config`, `internal/platform`):**
+  - Fail-fast env loading for `HTTP_PORT`, `DATABASE_URL`, `REDIS_ADDR`, `REDIS_PASSWORD`, `JWT_SECRET` (>= 32 chars), `JWT_TTL` (default `60m`), `LOG_LEVEL`, plus `SEED_PASSWORD` for `cmd/seed`.
+  - Added bounded `pgxpool` (`MaxConns=10`), `go-redis` v9 client, JSON `slog` logger, and startup `golang-migrate` runner using `migrations.FS` (`//go:embed *.sql`) and the `pgx/v5` database driver.
+- **Auth, HTTP middleware, and user module (`internal/auth`, `internal/httpx`, `internal/user`):**
+  - Bcrypt cost `12` hashing plus runtime-generated dummy hash (`VerifyDummyPassword`) so unknown emails and wrong passwords take uniform CPU time and return identical `401 INVALID_CREDENTIALS` responses.
+  - HS256 JWT manager (`sub`, `role`, `iat`, `exp`, `iss`) pinning `HS256` inside both `WithValidMethods` and the key callback to block algorithm confusion.
+  - Canonical JSON error envelope (`{"error":{"code","message","details"}}`), `RequestID`, `Recover`, `AccessLog` (never logging headers/passwords/tokens), `Authenticate`, `RequireRole`, and `/healthz` (2s ping timeout on Postgres and Redis).
+  - Clean `handler -> service -> repository` layering with interfaces for unit testing (`POST /api/v1/auth/login`, `GET /api/v1/auth/me`).
+- **Seed, Dockerfile, and Compose:**
+  - `cmd/seed` idempotently upserts `staff@aurix.test` and 3 customers (`alice@aurix.test`, `bob@aurix.test`, `carol@aurix.test`) with `NPR` accounts via `ON CONFLICT`.
+  - Multi-stage `Dockerfile` (`golang:1.27-alpine` -> `alpine:3.21` non-root `appuser`, `CGO_ENABLED=0`) building `/app/server` and `/app/seed`, wired into `docker-compose.yml` (`127.0.0.1:8080`, `mem_limit: 64m`).
+- **Gotchas:**
+  - `.env` keeps `localhost` for `DATABASE_URL` and `REDIS_ADDR` so host `go run` works, while `docker-compose.yml` overrides those two keys in `account-service.environment` to `postgres:5432` and `redis:6379` for container networking.
+  - `go mod tidy` downloads test-only dependencies of upstream libraries (`golang-migrate`, `pgx`, `go-redis`) when updating `go.sum`, so it requires network access outside the sandbox.
+- **Commands run and verification output:**
+  - `go vet ./...` and `go test -count=1 ./... -v`: all tests passed across `internal/auth` (1.189s), `internal/config` (0.003s), `internal/httpx` (0.004s), and `internal/user` (1.964s).
+  - `cp .env.example .env && docker compose up -d --build --wait`: all 3 containers (`postgres`, `redis`, `account-service`) built and reached `Healthy`; startup log showed `version=1, dirty=false, changed=true`.
+  - `docker compose exec -T account-service /app/seed` (run twice): first run logged `users_upserted=4, accounts_created=3`; second run logged `users_upserted=4, accounts_created=0`.
+  - `curl` checks: `POST /api/v1/auth/login` returned `200` with Bearer JWT; wrong password and unknown email returned identical `401` `INVALID_CREDENTIALS` JSON; `GET /api/v1/auth/me` returned `200` with token and `401` without/garbage token; `GET /healthz` returned `200 {"status":"ok"}`, then `503` with `{"dependencies":{"postgres":"ok","redis":"failed"}}` after `docker compose stop redis`, and `200` again after `docker compose start redis`.
+  - `docker stats --no-stream`: `account-service` `16.45MiB / 64MiB`, `postgres` `88.54MiB / 256MiB`, `redis` `10.47MiB / 96MiB`.
+  - `docker compose down -v && rm -f .env`.

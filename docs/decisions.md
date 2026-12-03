@@ -49,3 +49,33 @@
 - **Context:** The hiring task targets a fast, strongly typed backend with low container memory usage and a reactive single-page web UI.
 - **Decision:** Build backend microservices (`account-service`, `notification-service`) in Go and the web client (`frontend/`) in Vue 3.
 - **Consequence:** Small compiled Go binaries keep runtime memory low alongside Kafka and OpenSearch, while Vue 3 provides a clean component and store model for customer and staff workflows.
+
+## 9. HS256 JWT Signing with Explicit Algorithm Pinning
+
+- **Context:** Access tokens need stateless verification in `account-service` without the operational overhead of RSA/ECDSA key rotation in early steps.
+- **Decision:** Sign tokens with `HS256` using a required 32+ character `JWT_SECRET`, set `sub`, `role`, `iat`, `exp`, and `iss`, and reject any non-`HS256` token both via `jwt.WithValidMethods` and inside the key callback.
+- **Consequence:** Blocks algorithm confusion attacks (`alg=none` or forcing asymmetric public-key verification under HMAC); requires rotating to asymmetric signing (RS256/EdDSA) if untrusted third-party services later need to verify tokens.
+
+## 10. Bcrypt Cost 12 for Password Hashing
+
+- **Context:** Stored passwords must resist offline brute-force cracking while remaining fast enough for interactive logins and unit tests on an 8 GB laptop.
+- **Decision:** Use `golang.org/x/crypto/bcrypt` at cost `12` (`auth.BcryptCost = 12`).
+- **Consequence:** Each hash/compare takes roughly 200ms on local CPU, strongly slowing password guessing without introducing login rate-queue bottlenecks for this prototype.
+
+## 11. Embedded SQL Migrations Run on Server Startup
+
+- **Context:** Manual `psql` migration commands are error-prone when rebuilding Compose volumes or starting fresh containers.
+- **Decision:** Embed `services/account-service/migrations/*.sql` via `//go:embed *.sql` and execute pending migrations at `cmd/server` startup using `golang-migrate` with the `pgx/v5` database driver and `iofs` source driver.
+- **Consequence:** The container image is self-contained and safe to restart repeatedly (`ErrNoChange` is a no-op); future multi-replica deployments should coordinate startup migrations or move them to a pre-deploy job.
+
+## 12. Uniform Login Error and Dummy Bcrypt Timing Defense
+
+- **Context:** Returning different messages or skipping password hashing for unknown emails allows attackers to enumerate valid accounts via error text or response latency.
+- **Decision:** Return the same `401 INVALID_CREDENTIALS` payload for both wrong passwords and unknown emails, and run `auth.VerifyDummyPassword` against a runtime-generated bcrypt hash when an email is absent.
+- **Consequence:** Prevents user enumeration via login responses at a fixed ~200ms CPU cost on unknown-email attempts.
+
+## 13. HTTP 400 Bad Request for Validation Failures
+
+- **Context:** REST APIs commonly choose either `400 Bad Request` or `422 Unprocessable Entity` for invalid payloads and field validation errors.
+- **Decision:** Map malformed JSON and field-level validation failures uniformly to `400 Bad Request` with code `VALIDATION_FAILED` and `details: [{field, message}]`.
+- **Consequence:** Keeps client error handling simple (one 400 contract for syntax and schema validation) while still surfacing per-field messages.
