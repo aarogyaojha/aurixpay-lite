@@ -1,0 +1,117 @@
+// Command server runs the account-service HTTP API with automatic migrations and graceful shutdown.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/auth"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
+	"github.com/go-chi/chi/v5"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "account-service fatal: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := platform.NewLogger(cfg.LogLevel)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if _, err := platform.RunMigrations(cfg.DatabaseURL, logger); err != nil {
+		return fmt.Errorf("run migrations: %w", err)
+	}
+
+	pgPool, err := platform.NewPostgresPool(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect postgres: %w", err)
+	}
+	defer pgPool.Close()
+
+	redisClient, err := platform.NewRedisClient(ctx, cfg.RedisAddr, cfg.RedisPassword)
+	if err != nil {
+		return fmt.Errorf("connect redis: %w", err)
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("close redis client failed", "error", err)
+		}
+	}()
+
+	tokens, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
+	if err != nil {
+		return fmt.Errorf("init token manager: %w", err)
+	}
+
+	userRepo := user.NewPgxRepository(pgPool)
+	userService := user.NewService(userRepo, tokens)
+	userHandler := user.NewHandler(userService, logger)
+
+	healthHandler := httpx.HealthHandler(
+		pgPool,
+		httpx.PingerFunc(func(ctx context.Context) error {
+			return redisClient.Ping(ctx).Err()
+		}),
+	)
+
+	router := httpx.NewRouter(logger, healthHandler, func(r chi.Router) {
+		r.Post("/auth/login", userHandler.Login)
+		r.With(httpx.Authenticate(tokens, logger)).Get("/auth/me", userHandler.Me)
+	})
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.HTTPPort,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("http server listening", "port", cfg.HTTPPort)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("http server: %w", err)
+		}
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+
+	logger.Info("account-service stopped cleanly", slog.String("port", cfg.HTTPPort))
+	return nil
+}
