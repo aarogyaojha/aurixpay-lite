@@ -1,6 +1,6 @@
 # Database Reference
 
-**TL;DR:** AurixPay Lite runs a single `postgres:16-alpine` instance hosting `account_db` (active schema via `000001_init`) and `notification_db` (created at init, tables Planned). `account_db` stores users, accounts, beneficiaries, immutable transaction records, and a transactional `outbox_events` table.
+**TL;DR:** AurixPay Lite runs a single `postgres:16-alpine` instance hosting `account_db` (active schema via `000001_init`) and `notification_db` (created at init, tables Planned). `account_db` stores users, accounts, beneficiaries, transaction records (amount and parties fixed after insert), and a transactional `outbox_events` table.
 
 ## Databases
 
@@ -115,7 +115,7 @@ Stores saved transfer recipients owned by a user.
 
 ### `transactions`
 
-Immutable ledger of outgoing transfer requests and staff review outcomes.
+Ledger of outgoing transfers. Amount and parties never change after insert; only status and review fields are updated by staff.
 
 | Column | Type | Nullable | Default | Constraints |
 | :--- | :--- | :--- | :--- | :--- |
