@@ -12,10 +12,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/account"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/auth"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
 	"github.com/go-chi/chi/v5"
 )
@@ -67,6 +70,20 @@ func run() error {
 	userService := user.NewService(userRepo, tokens)
 	userHandler := user.NewHandler(userService, logger)
 
+	dashboardCache := account.NewRedisDashboardCache(redisClient)
+	accountRepo := account.NewPgxRepository(pgPool)
+	accountService := account.NewService(accountRepo, dashboardCache, logger)
+	accountHandler := account.NewHandler(accountService, logger)
+
+	beneficiaryRepo := beneficiary.NewPgxRepository(pgPool)
+	beneficiaryService := beneficiary.NewService(beneficiaryRepo)
+	beneficiaryHandler := beneficiary.NewHandler(beneficiaryService, logger)
+
+	txRunner := transaction.NewPgxTxRunner(pgPool)
+	txHistoryRepo := transaction.NewPgxHistoryRepository(pgPool)
+	txService := transaction.NewService(txRunner, txHistoryRepo, dashboardCache, logger)
+	txHandler := transaction.NewHandler(txService, logger)
+
 	healthHandler := httpx.HealthHandler(
 		pgPool,
 		httpx.PingerFunc(func(ctx context.Context) error {
@@ -77,6 +94,18 @@ func run() error {
 	router := httpx.NewRouter(logger, healthHandler, func(r chi.Router) {
 		r.Post("/auth/login", userHandler.Login)
 		r.With(httpx.Authenticate(tokens, logger)).Get("/auth/me", userHandler.Me)
+
+		r.Group(func(cr chi.Router) {
+			cr.Use(httpx.Authenticate(tokens, logger))
+			cr.Use(httpx.RequireRole("customer", logger))
+
+			cr.Get("/dashboard", accountHandler.Dashboard)
+			cr.Get("/beneficiaries", beneficiaryHandler.List)
+			cr.Post("/beneficiaries", beneficiaryHandler.Create)
+			cr.Delete("/beneficiaries/{id}", beneficiaryHandler.Delete)
+			cr.Post("/transfers", txHandler.CreateTransfer)
+			cr.Get("/transactions", txHandler.ListHistory)
+		})
 	})
 
 	srv := &http.Server{
