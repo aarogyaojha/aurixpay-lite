@@ -60,3 +60,36 @@ Built the layered `account-service` Go foundation (`config`, `platform`, `auth`,
   - `curl` checks: `POST /api/v1/auth/login` returned `200` with Bearer JWT; wrong password and unknown email returned identical `401` `INVALID_CREDENTIALS` JSON; `GET /api/v1/auth/me` returned `200` with token and `401` without/garbage token; `GET /healthz` returned `200 {"status":"ok"}`, then `503` with `{"dependencies":{"postgres":"ok","redis":"failed"}}` after `docker compose stop redis`, and `200` again after `docker compose start redis`.
   - `docker stats --no-stream`: `account-service` `16.45MiB / 64MiB`, `postgres` `88.54MiB / 256MiB`, `redis` `10.47MiB / 96MiB`.
   - `docker compose down -v && rm -f .env`.
+
+## Step 3: Customer Backend in `account-service`
+
+### Summary
+
+Implemented the strict minor-unit `money` parser and customer-scoped `account`, `beneficiary`, and `transaction` modules (`handler -> service -> repository`) under `/api/v1` guarded by `RequireRole("customer")`. Added Redis cache-aside for `/dashboard` with post-commit invalidation, row-locked transfers (`FOR UPDATE`) writing `transactions` and `outbox_events` atomically, paginated transaction history, expanded `cmd/seed`, and a concurrency integration test.
+
+### Details
+
+- **Money parser (`internal/money`):**
+  - Parses decimal strings into `int64` paisa without `float64`, enforcing positive values, at most 2 decimals, max `1,000,000.00 NPR`, and rejecting whitespace, signs, and exponent notation.
+- **Account dashboard (`internal/account`, `GET /api/v1/dashboard`):**
+  - Queries account summary plus the latest 5 transactions (`created_at DESC, id DESC`).
+  - Caches under `dashboard:{userID}` (60s TTL); Redis errors log a warning and fall back to Postgres without failing requests.
+- **Beneficiaries (`internal/beneficiary`, `GET/POST /api/v1/beneficiaries`, `DELETE /api/v1/beneficiaries/{id}`):**
+  - Validates trimmed inputs and 8 to 20 digit account numbers, maps duplicate `(user_id, account_number)` to `409 CONFLICT`, and scopes deletes by `(id, user_id)` returning `404` for both missing and foreign records so IDs cannot be probed.
+- **Transfers and history (`internal/transaction`, `POST /api/v1/transfers`, `GET /api/v1/transactions`):**
+  - `TxRunner.WithinTx` locks the sender row (`SELECT ... FOR UPDATE`), verifies balance (`422 INSUFFICIENT_FUNDS`), debits the account, inserts a `completed` transaction copying beneficiary fields (savepoint retry up to 3 times on reference collision), and inserts a versioned `transfer.completed` event (`version: 1`) into `outbox_events`.
+  - Deletes `dashboard:{userID}` only after transaction commit.
+  - Paginated `GET /api/v1/transactions` validates `page >= 1` and `1 <= pageSize <= 50` using parameterized `LIMIT/OFFSET` SQL.
+- **Seed and concurrency integration test:**
+  - `cmd/seed` idempotently seeds 2 beneficiaries per customer and 8 historical demo transactions for Alice (`ON CONFLICT DO NOTHING`).
+  - Added `//go:build integration` test firing 20 concurrent `100.00` transfers against a `1000.00` account.
+- **Gotchas:**
+  - Inside a PostgreSQL transaction, an `INSERT` unique-violation (`23505`) aborts the entire transaction unless wrapped in a `SAVEPOINT` (`subTx := tx.Begin(ctx)`).
+  - In Go tests, `defer pool.Close()` runs before `t.Cleanup(...)`, so closing the pool must live inside `t.Cleanup` so cleanup SQL executes while the pool is still open.
+- **Commands run and verification output:**
+  - `go vet ./...`, `go vet -tags integration ./...`, and `go test -count=1 ./...` passed across all packages (`account`, `auth`, `beneficiary`, `config`, `httpx`, `money`, `transaction`, `user`).
+  - `docker compose up -d --build --wait` and two runs of `docker compose exec -T account-service /app/seed`: run 1 created 3 accounts, 6 beneficiaries, 8 transactions; run 2 created 0 (idempotent).
+  - `DATABASE_URL=... go test -tags integration -count=1 ./internal/transaction -run TestTransferConcurrency_Integration -v`: passed in `0.270s` (10 succeeded, 10 failed with insufficient funds, final balance `0.00`, 10 transactions, 10 outbox rows, cleaned up).
+  - Live `curl` checks confirmed dashboard cache miss/hit + `redis-cli` TTL `60`, beneficiary create `201` / duplicate `409` / foreign delete `404`, transfer `201` + cache `DEL` + updated balance `48749.50`, insufficient funds `422`, invalid amounts `-5`/`10.999`/`abc` `400`, pagination pages 1 & 2 (`total: 9`), staff token `403`, missing token `401`, and `outbox_events` payload `"version": 1`.
+  - `docker stats --no-stream`: `account-service` `17.83MiB / 64MiB`, `postgres` `88.69MiB / 256MiB`, `redis` `40.5MiB / 96MiB`.
+  - `docker compose down -v && rm -f .env`.

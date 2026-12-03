@@ -79,3 +79,33 @@
 - **Context:** REST APIs commonly choose either `400 Bad Request` or `422 Unprocessable Entity` for invalid payloads and field validation errors.
 - **Decision:** Map malformed JSON and field-level validation failures uniformly to `400 Bad Request` with code `VALIDATION_FAILED` and `details: [{field, message}]`.
 - **Consequence:** Keeps client error handling simple (one 400 contract for syntax and schema validation) while still surfacing per-field messages.
+
+## 14. Pessimistic Row Lock (`SELECT ... FOR UPDATE`) vs Optimistic Locking
+
+- **Context:** Concurrent transfers from the same customer account must never overdraft `accounts.balance`, even under heavy parallel bursts.
+- **Decision:** Lock the sender's `accounts` row inside the transfer transaction with `SELECT ... FOR UPDATE` before checking balance and debiting.
+- **Consequence:** Concurrent transfers on one account serialize cleanly at the database without caller-side retry loops or optimistic version-conflict failures; cross-account contention is zero because each user locks only their own row.
+
+## 15. Minor-Unit Integer Arithmetic (`int64` Paisa) for Money
+
+- **Context:** Binary floating-point (`float64`) cannot represent base-10 decimals like `0.10` or `1250.50` accurately.
+- **Decision:** Parse JSON string amounts strictly into `int64` minor units (paisa) in `internal/money`, perform all arithmetic in `int64`, and format back to fixed 2-decimal strings for `NUMERIC(14,2)` SQL parameters and API JSON responses.
+- **Consequence:** Eliminates rounding drift while preserving exact compatibility with PostgreSQL `NUMERIC(14,2)` storage.
+
+## 16. HTTP 404 for Foreign Resources (Beneficiaries)
+
+- **Context:** Returning `403 Forbidden` when user A accesses or deletes user B's beneficiary ID confirms that the UUID exists in the database.
+- **Decision:** Scope beneficiary lookups and deletes with `WHERE id = $1 AND user_id = $2` and return `404 NOT_FOUND` for both missing and foreign IDs.
+- **Consequence:** Prevents IDOR enumeration/probing of other users' beneficiary UUIDs without altering legitimate caller behavior.
+
+## 17. Post-Commit Redis Cache Invalidation
+
+- **Context:** Deleting `dashboard:{userID}` before the database transaction commits creates a race window where a concurrent `GET /api/v1/dashboard` reads pre-commit data from Postgres and repopulates Redis with a stale balance.
+- **Decision:** Issue `DEL dashboard:{userID}` strictly after `WithinTx` commits, and log a warning without failing the transfer if Redis is unreachable.
+- **Consequence:** Eliminates stale pre-commit cache races; in the rare case Redis `DEL` fails after commit, cached data expires naturally within the 60-second TTL.
+
+## 18. Single-Sided Ledger Debit (External Beneficiaries Only)
+
+- **Context:** AurixPay Lite models saved beneficiaries as external bank accounts (`name`, `account_number`, `bank_name`) rather than internal `accounts` rows.
+- **Decision:** Debit only the sender's `accounts` row during `POST /api/v1/transfers`, without writing an offsetting internal credit leg.
+- **Consequence:** Simplifies the prototype transfer transaction while preserving complete recipient snapshots on `transactions`; supporting internal wallet-to-wallet transfers later would require linking internal recipient accounts and locking both rows in deterministic ID order.

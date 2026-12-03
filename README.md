@@ -1,6 +1,6 @@
 # AurixPay Lite
 
-**TL;DR:** AurixPay Lite is a digital-payments monorepo with Go services, PostgreSQL, Redis, and Planned Vue 3 UI, Kafka, and OpenSearch. Step 1 (Compose baseline and `account_db` schema) and Step 2 (`account-service` foundation, embedded startup migrations, idempotent seed, and JWT auth) are complete; transfers, notifications, and UI are Planned.
+**TL;DR:** AurixPay Lite is a digital-payments monorepo with Go services, PostgreSQL, Redis, and Planned Vue 3 UI, Kafka, and OpenSearch. Steps 1 through 3 are complete (`account-service` auth, customer dashboard with Redis cache, beneficiaries CRUD, concurrency-safe transfers with transactional outbox, and paginated transaction history); staff review, OpenSearch, Kafka notifications, and frontend are Planned.
 
 ## Prerequisites
 
@@ -62,10 +62,14 @@ aurixpay-lite/
     │   │   ├── server/main.go                    # HTTP server wiring, auto-migrations, graceful shutdown
     │   │   └── seed/main.go                      # Idempotent development user/account seeder
     │   ├── internal/
+    │   │   ├── account/                          # Customer dashboard reads and Redis cache-aside
     │   │   ├── auth/                             # Bcrypt hashing, dummy timing guard, HS256 JWT
+    │   │   ├── beneficiary/                      # Saved recipient CRUD scoped to caller
     │   │   ├── config/                           # Fail-fast env loading and validation
     │   │   ├── httpx/                            # Chi router, JSON error contract, middleware, /healthz
+    │   │   ├── money/                            # Strict minor-unit (paisa) parser and formatter
     │   │   ├── platform/                         # Structured JSON logger, pgxpool, redis, migrate runner
+    │   │   ├── transaction/                      # Atomic transfers with outbox and paginated history
     │   │   └── user/                             # User repository, login service, /auth/login & /auth/me
     │   └── migrations/
     │       ├── embed.go                          # Exposes embedded *.sql files via embed.FS
@@ -74,32 +78,47 @@ aurixpay-lite/
     └── notification-service/                     # Planned: Kafka consumer and notification worker
 ```
 
+## API Endpoints (`account-service`)
+
+| Method & Path | Auth & Role | Purpose | Status |
+| :--- | :--- | :--- | :--- |
+| `GET /healthz` | Public | Checks Postgres and Redis connectivity (2s timeout) | Active |
+| `POST /api/v1/auth/login` | Public | Authenticates email/password and returns Bearer JWT | Active |
+| `GET /api/v1/auth/me` | Bearer JWT | Returns current authenticated user profile | Active |
+| `GET /api/v1/dashboard` | Customer JWT | Returns account summary, balance, and last 5 transfers (cached 60s) | Active |
+| `GET /api/v1/beneficiaries` | Customer JWT | Lists caller's saved beneficiaries | Active |
+| `POST /api/v1/beneficiaries` | Customer JWT | Adds a saved beneficiary (409 on duplicate accountNumber) | Active |
+| `DELETE /api/v1/beneficiaries/{id}` | Customer JWT | Deletes caller's beneficiary (404 if missing or foreign) | Active |
+| `POST /api/v1/transfers` | Customer JWT | Debits account, inserts transaction and outbox event atomically | Active |
+| `GET /api/v1/transactions` | Customer JWT | Paginated customer transfer history (`page`, `pageSize`) | Active |
+| Staff review & search endpoints | Staff JWT | Flagged transfer queue, approval, and OpenSearch queries | Planned |
+
 ## Status Checklist
 
 ### Required Features
 
 - [x] Customer and staff authentication (`POST /api/v1/auth/login`, `GET /api/v1/auth/me`, HS256 JWT, `RequireRole` middleware; UI and refresh tokens Planned)
-- [ ] Account balance and profile lookup (Planned)
-- [ ] Saved beneficiary management (Planned)
-- [ ] Fund transfers with concurrency-safe balance debit and unique reference (Planned)
+- [x] Account balance and profile lookup (`GET /api/v1/dashboard` with Redis 60s cache)
+- [x] Saved beneficiary management (`GET`, `POST`, `DELETE /api/v1/beneficiaries`)
+- [x] Fund transfers with concurrency-safe balance debit and unique reference (`POST /api/v1/transfers` with `FOR UPDATE` lock and outbox)
 - [ ] Rule-based transfer flagging and staff review/approval workflow (Planned)
-- [ ] Transaction history, filtering, and search via OpenSearch (Planned)
-- [ ] Asynchronous transfer and review notifications via transactional outbox and Kafka (Planned)
+- [ ] Transaction history, filtering, and search via OpenSearch (SQL pagination done in `GET /api/v1/transactions`; search via OpenSearch Planned)
+- [ ] Asynchronous transfer and review notifications via transactional outbox and Kafka (`outbox_events` written on transfer; Kafka relay and `notification-service` Planned)
 
 ### Technical Requirements
 
-- [ ] Go backend services (`account-service` auth foundation and healthz done; transfer/beneficiary modules and `notification-service` Planned)
+- [ ] Go backend services (`account-service` customer backend done; flagging/staff endpoints and `notification-service` Planned)
 - [ ] Vue 3 frontend (Planned)
 - [ ] PostgreSQL schema and migrations (`000001_init` and embedded startup runner done; `notification_db` schema Planned)
-- [ ] Redis integration for caching and rate limiting (`redis:7-alpine` connected and checked in `/healthz`; caching and rate limiting Planned)
+- [x] Redis integration for caching and rate limiting (`dashboard:{userID}` cache with 60s TTL and fallback active; login rate limiting Planned)
 - [ ] Kafka event streaming and outbox relay (Planned)
 - [ ] OpenSearch indexing and search queries (Planned)
 - [ ] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, and `account-service` running with `mem_limit`; Kafka, OpenSearch, `notification-service`, and `frontend` Planned)
-- [ ] Automated unit and integration tests (`auth`, `config`, `httpx`, and `user` unit/handler tests added; remaining modules and integration tests Planned)
+- [x] Automated unit and integration tests (unit/handler tests across packages plus `-tags integration` concurrency test against Compose Postgres)
 
 ## Test Credentials
 
-Seeded by `docker compose exec account-service /app/seed` using `SEED_PASSWORD` from `.env` (`.env.example` default: `dev-seed-password-change-me`):
+Seeded by `docker compose exec account-service /app/seed` using `SEED_PASSWORD` from `.env` (`.env.example` default: `dev-seed-password-change-me`). Also seeds 2 beneficiaries per customer and 8 demo completed transactions for Alice.
 
 | Email | Role | Account & Initial Balance | Password |
 | :--- | :--- | :--- | :--- |
@@ -118,7 +137,13 @@ go vet ./...
 go test ./... -v
 ```
 
-End-to-end integration tests against live Postgres/Redis containers are Planned for later steps.
+Run the transfer concurrency integration test against a running Compose PostgreSQL instance:
+
+```bash
+cd services/account-service
+DATABASE_URL="postgres://aurixpay:changeme_postgres@127.0.0.1:5432/account_db?sslmode=disable" \
+  go test -tags integration -count=1 ./internal/transaction -run TestTransferConcurrency_Integration -v
+```
 
 ## Documentation
 
