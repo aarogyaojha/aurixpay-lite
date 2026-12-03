@@ -16,6 +16,8 @@ const (
 	CodeUnauthorized       = "UNAUTHORIZED"
 	CodeForbidden          = "FORBIDDEN"
 	CodeNotFound           = "NOT_FOUND"
+	CodeConflict           = "CONFLICT"
+	CodeInsufficientFunds  = "INSUFFICIENT_FUNDS"
 	CodeMethodNotAllowed   = "METHOD_NOT_ALLOWED"
 	CodeInternalError      = "INTERNAL_ERROR"
 )
@@ -98,6 +100,47 @@ func NotFoundError(message string) *APIError {
 		Code:    CodeNotFound,
 		Message: message,
 	}
+}
+
+// ConflictError constructs a 409 Conflict APIError.
+func ConflictError(message string) *APIError {
+	return &APIError{
+		Status:  http.StatusConflict,
+		Code:    CodeConflict,
+		Message: message,
+	}
+}
+
+// InsufficientFundsError constructs a 422 Unprocessable Entity APIError for low balances.
+func InsufficientFundsError(message string) *APIError {
+	return &APIError{
+		Status:  http.StatusUnprocessableEntity,
+		Code:    CodeInsufficientFunds,
+		Message: message,
+	}
+}
+
+// IsValidUUID reports whether raw is a canonical 36-character lowercase/uppercase hex UUID.
+func IsValidUUID(raw string) bool {
+	if len(raw) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := raw[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
 }
 
 // InternalError constructs a 500 Internal Server Error wrapping an internal cause.
