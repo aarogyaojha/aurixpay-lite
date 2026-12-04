@@ -16,9 +16,12 @@ const (
 	defaultLogLevel             = "info"
 	minJWTSecretLen             = 32
 	defaultKafkaTopic           = "transaction-events"
+	defaultKafkaDLQTopic        = "transaction-events.dlq"
 	defaultOutboxPollInterval   = 500 * time.Millisecond
 	defaultOutboxBatchSize      = 100
 	defaultOutboxPublishTimeout = 10 * time.Second
+	defaultOpenSearchURL        = "http://opensearch:9200"
+	defaultOpenSearchIndex      = "transactions-v1"
 )
 
 // Config holds validated settings required by the account-service HTTP server.
@@ -32,9 +35,12 @@ type Config struct {
 	LogLevel             string
 	KafkaBrokers         string
 	KafkaTopic           string
+	KafkaDLQTopic        string
 	OutboxPollInterval   time.Duration
 	OutboxBatchSize      int
 	OutboxPublishTimeout time.Duration
+	OpenSearchURL        string
+	OpenSearchIndex      string
 }
 
 // SeedConfig holds validated settings required by the database seed command.
@@ -78,6 +84,11 @@ func Load() (Config, error) {
 		kafkaTopic = defaultKafkaTopic
 	}
 
+	kafkaDLQTopic := strings.TrimSpace(os.Getenv("KAFKA_DLQ_TOPIC"))
+	if kafkaDLQTopic == "" {
+		kafkaDLQTopic = defaultKafkaDLQTopic
+	}
+
 	outboxPollInterval := defaultOutboxPollInterval
 	if rawInterval := strings.TrimSpace(os.Getenv("OUTBOX_POLL_INTERVAL")); rawInterval != "" {
 		parsed, err := time.ParseDuration(rawInterval)
@@ -106,6 +117,16 @@ func Load() (Config, error) {
 		} else {
 			outboxPublishTimeout = parsed
 		}
+	}
+
+	openSearchURL := strings.TrimSpace(os.Getenv("OPENSEARCH_URL"))
+	if openSearchURL == "" {
+		openSearchURL = defaultOpenSearchURL
+	}
+
+	openSearchIndex := strings.TrimSpace(os.Getenv("OPENSEARCH_INDEX"))
+	if openSearchIndex == "" {
+		openSearchIndex = defaultOpenSearchIndex
 	}
 
 	// Secret length is checked strictly because weak HS256 keys enable offline brute-force attacks.
@@ -149,9 +170,40 @@ func Load() (Config, error) {
 		LogLevel:             logLevel,
 		KafkaBrokers:         kafkaBrokers,
 		KafkaTopic:           kafkaTopic,
+		KafkaDLQTopic:        kafkaDLQTopic,
 		OutboxPollInterval:   outboxPollInterval,
 		OutboxBatchSize:      outboxBatchSize,
 		OutboxPublishTimeout: outboxPublishTimeout,
+		OpenSearchURL:        openSearchURL,
+		OpenSearchIndex:      openSearchIndex,
+	}, nil
+}
+
+// ReindexConfig holds database and OpenSearch settings for the reindex command.
+type ReindexConfig struct {
+	DatabaseURL     string
+	OpenSearchURL   string
+	OpenSearchIndex string
+}
+
+// LoadReindex reads the settings required by the standalone reindex command.
+func LoadReindex() (ReindexConfig, error) {
+	databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if databaseURL == "" {
+		return ReindexConfig{}, errors.New("DATABASE_URL is required")
+	}
+	openSearchURL := strings.TrimSpace(os.Getenv("OPENSEARCH_URL"))
+	if openSearchURL == "" {
+		openSearchURL = defaultOpenSearchURL
+	}
+	openSearchIndex := strings.TrimSpace(os.Getenv("OPENSEARCH_INDEX"))
+	if openSearchIndex == "" {
+		openSearchIndex = defaultOpenSearchIndex
+	}
+	return ReindexConfig{
+		DatabaseURL:     databaseURL,
+		OpenSearchURL:   openSearchURL,
+		OpenSearchIndex: openSearchIndex,
 	}, nil
 }
 
