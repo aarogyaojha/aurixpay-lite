@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	maxReferenceRetries = 3
-	refAlphabet         = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	maxReferenceRetries   = 3
+	refAlphabet           = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	cacheInvalidateTimeout = 2 * time.Second
 )
 
 // DashboardInvalidator deletes the cached dashboard entry after a transfer commits.
@@ -139,10 +140,13 @@ func (s *Service) Transfer(ctx context.Context, userID string, input TransferInp
 	}
 
 	// Invalidate dashboard cache ONLY after the database transaction commits.
-	// Deleting earlier allows a concurrent GET /dashboard to read pre-commit state and
-	// re-cache a stale balance; a failed DEL logs a warning without failing the transfer.
+	// Detach cancellation from the request context with a 2s timeout so a client
+	// disconnecting right after commit cannot abort DEL and leave a stale balance
+	// cached for up to 60s.
 	if s.cache != nil {
-		if err := s.cache.Delete(ctx, userID); err != nil && s.logger != nil {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheInvalidateTimeout)
+		defer cancel()
+		if err := s.cache.Delete(delCtx, userID); err != nil && s.logger != nil {
 			s.logger.Warn("dashboard cache invalidation failed after transfer commit",
 				"user_id", userID,
 				"transaction_id", created.ID,
