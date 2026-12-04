@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5b. Only facts true of the implemented repository state are listed.
+**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5c. Only facts true of the implemented repository state are listed.
 
 ## Assumptions
 
@@ -12,6 +12,7 @@
 - **Local Kafka security:** Kafka uses PLAINTEXT inside the private Compose network with no authentication. This is a local-development trade-off, not a production security configuration.
 - **Single broker:** Kafka runs as one KRaft broker with replication factor one, so broker or host failure has no replica failover.
 - **Outbox latency:** The relay polls every 500 ms by default. Published transfer events are normally delivered within a poll cycle plus Kafka and consumer processing time.
+- **Outbox publish deadline:** The relay enforces a 10-second default deadline outside the Kafka client, so an unresponsive publish cannot keep its database transaction open. It does not start another publish while a timed-out one remains active. After that publish finishes, the rolled-back batch is retried and may be duplicated; consumers must be idempotent.
 - **Relay ordering scope:** Per-account publish ordering holds with one relay instance. `SKIP LOCKED` lets multiple instances claim different batches, which can interleave that ordering.
 - **Outbox poison row:** A permanently malformed outbox payload would keep the oldest batch failing and block later rows. Current account-service producer code emits valid event payloads, and no outbox quarantine exists.
 - **Consumer retries:** Transient notification database and Kafka failures retry indefinitely with backoff. There is no maximum retry count; permanent SQLSTATE class 22 and 23 errors are sent to the DLQ.

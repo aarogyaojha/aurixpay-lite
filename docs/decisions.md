@@ -196,9 +196,9 @@
 
 ## 33. Bound Outbox Publish Time
 
-- **Context:** A synchronous Kafka publish happens while the relay transaction holds locks on unpublished outbox rows. An unbounded broker wait could hold that database transaction open throughout an outage.
-- **Decision:** Wrap each publish in `OUTBOX_PUBLISH_TIMEOUT` (default `10s`) and configure franz-go delivery and produce-request timeouts to the same limit.
-- **Consequence:** Timeout returns the batch to the outbox through rollback, releases row locks, and enters the existing exponential retry backoff without marking rows published.
+- **Context:** A synchronous Kafka publish happens while the relay transaction holds locks on unpublished outbox rows. A franz-go publish can remain blocked after its context deadline, keeping those locks open.
+- **Decision:** Enforce `OUTBOX_PUBLISH_TIMEOUT` (default `10s`) with a relay-owned timer outside the publisher call. Pass the parent context to the publisher goroutine, and allow at most one publish to remain active.
+- **Consequence:** On timeout the relay returns an error and rolls back the transaction regardless of Kafka client cancellation behavior. Further cycles back off without starting another publish until the abandoned call finishes. The batch is then selected and published again, so a late successful produce may be duplicated and consumers must be idempotent.
 
 ## 34. Dead-Letter Permanent Consumer Database Errors
 

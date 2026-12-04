@@ -252,3 +252,47 @@ Bounded each outbox publish to a configurable timeout, preventing broker outages
   go: github.com/cespare/xxhash/v2@v2.3.0: Get "https://proxy.golang.org/github.com/cespare/xxhash/v2/@v/v2.3.0.mod": dial tcp: lookup proxy.golang.org on 192.168.65.7:53: read udp 172.17.0.3:48746->192.168.65.7:53: i/o timeout
   ```
   Retrying `docker buildx build --network host` also could not fetch Alpine package indexes (`temporary error`), so the Docker-backed transfer, outage, database, and Kafka recovery checks could not be run. `docker compose ps -a` showed no containers. Cleanup ran `docker compose down -v; rm -f .env` successfully.
+
+## Step 5c: Enforce the Outbox Publish Deadline
+
+### Summary
+
+Replaced the context-only publish bound with a relay-owned timer so the database transaction returns even if `Publisher.Publish` ignores cancellation. The relay passes its parent context to the publisher goroutine and tracks one pending call to avoid stacking abandoned publishes. A late successful publish can be followed by one retry of its rolled-back batch, preserving at-least-once delivery and requiring idempotent consumers.
+
+### Details
+
+- **Failed live drill:** The previously reported Kafka outage run with a 10-second publish timeout left the account database transaction open at ages of 25 and 45 seconds, with no `outbox relay cycle failed` log. The relay called `Publish` inline and depended on its context behavior, so the transaction could not reach rollback while that call remained blocked.
+- **Relay change:** The relay starts `Publish` in a goroutine and reads from a buffered result channel or a timer. The timer returns the `ErrPublishTimeout` sentinel independently of the Kafka client's context handling, causing the callback to return and the transaction to roll back. The publisher receives the relay's parent context, so service cancellation still reaches it. The relay retains one pending channel; cycles while that call is still running fail with `previous publish still pending` and use the existing backoff. Once it finishes, the rolled-back rows are selected and published again. That late completion can result in a duplicate batch, so consumers remain idempotent.
+- **Tests:** Kept the context-aware publish cancellation test and added a context-ignoring publisher blocked on a channel. It verifies `ErrPublishTimeout`, no published marks, no second call while pending, and a later retry of the same rows in ID order.
+- **Account-service verification:** `cd services/account-service && go vet ./... && go test ./...` exited `0`; vet produced no output. Test output:
+  ```text
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/seed	[no test files]
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/server	[no test files]
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/account	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/auth	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/money	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox	0.084s
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform	[no test files]
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user	(cached)
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/migrations	[no test files]
+  ```
+- **Race check:** `cd services/account-service && go test -race ./internal/outbox` exited `0`:
+  ```text
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox	1.093s
+  ```
+- **Compose and normal transfer:** `docker compose up -d --build --wait` exited `0`. Account-service, notification-service, Postgres, Redis, and Kafka were healthy; `kafka-init` exited `0`. The seed command exited `0` and reported `transactions_created:0` because the existing development database already had seed history. Alice's normal `1.25` transfer returned `HTTP 201`; outbox id `3` was published and the audit count rose from the pre-test baseline `2` to `3`.
+- **Kafka outage:** `docker compose stop kafka` succeeded. The outage transfer also returned `HTTP 201`; outbox id `4` remained pending. At about 15 seconds and about 30 seconds after the stop, the idle-in-transaction query returned `(0 rows)`. Relay logs around 25 seconds included:
+  ```text
+  {"time":"2026-12-04T09:22:32.304524023Z","level":"ERROR","msg":"outbox relay cycle failed","error":"publish events: outbox publish timed out after 10s","retry_in":500000000}
+  {"time":"2026-12-04T09:22:32.805281191Z","level":"ERROR","msg":"outbox relay cycle failed","error":"previous publish still pending","retry_in":1000000000}
+  {"time":"2026-12-04T09:22:33.805463722Z","level":"ERROR","msg":"outbox relay cycle failed","error":"previous publish still pending","retry_in":2000000000}
+  {"time":"2026-12-04T09:22:35.805878977Z","level":"ERROR","msg":"outbox relay cycle failed","error":"previous publish still pending","retry_in":4000000000}
+  {"time":"2026-12-04T09:22:39.80665937Z","level":"ERROR","msg":"outbox relay cycle failed","error":"previous publish still pending","retry_in":8000000000}
+  {"time":"2026-12-04T09:22:47.806896735Z","level":"ERROR","msg":"outbox relay cycle failed","error":"previous publish still pending","retry_in":16000000000}
+  ```
+- **Recovery:** `docker compose start kafka` succeeded. After 40 seconds, SQL showed `unpublished = 0`, outbox ids `4`, `3`, and `2` were published, and `audit_logs` had `4` rows (two pre-existing plus the two transfers from this drill). `kafka-consumer-groups.sh --describe --group notification-service` showed lag `0` on its active partition.
+- **Cleanup:** `docker compose down -v` and removal of the temporary `.env` were run after verification.

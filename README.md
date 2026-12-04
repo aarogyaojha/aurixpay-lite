@@ -131,6 +131,8 @@ aurixpay-lite/
 
 The frontend HTTP client applies a 15 second request timeout, combines it with caller cancellation, and reports invalid JSON on successful responses as `INVALID_RESPONSE`.
 
+The account outbox relay enforces a hard publish deadline independently of Kafka client cancellation. A publish that completes after its transaction rolls back can be duplicated on retry, so consumers must be idempotent.
+
 ## Local Services
 
 | Service | Host port | Health |
