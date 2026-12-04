@@ -1,13 +1,13 @@
 # Database Reference
 
-**TL;DR:** AurixPay Lite runs a single `postgres:16-alpine` instance hosting `account_db` (active schema via `000001_init`) and `notification_db` (created at init, tables Planned). `account_db` stores users, accounts, beneficiaries, transaction records (amount and parties fixed after insert), and a transactional `outbox_events` table.
+**TL;DR:** One `postgres:16-alpine` instance hosts `account_db` and `notification_db`. The account schema stores users, accounts, beneficiaries, transactions, and transactional outbox events; the notification schema stores idempotent audit and notification records.
 
 ## Databases
 
 | Database | Purpose | Status |
 | :--- | :--- | :--- |
 | `account_db` | Users, accounts, beneficiaries, transactions, and outbox events | Active (`services/account-service/migrations/000001_init.up.sql`) |
-| `notification_db` | Notification delivery records and consumer state for `notification-service` | Created by `docker/postgres/init/01-create-notification-db.sql`; tables Planned |
+| `notification_db` | Audit records and user notifications written by `notification-service` | Active via embedded `000001_init` migration |
 
 ## Entity Relationship Diagram (`account_db`)
 
@@ -154,6 +154,49 @@ Transactional outbox recording domain events inside the same database transactio
 
 ## How the Outbox Table Works
 
-1. During a transfer or staff review, `account-service` (Planned) updates `accounts` / `transactions` and inserts a row into `outbox_events` within the same PostgreSQL transaction.
+1. During a completed transfer, `account-service` updates `accounts` / `transactions` and inserts a row into `outbox_events` within the same PostgreSQL transaction.
 2. If the database transaction rolls back, no event is emitted; if it commits, the event is durable even if Kafka is temporarily unreachable.
-3. A background relay (Planned) queries `outbox_events` using `idx_outbox_events_unpublished` (`WHERE published_at IS NULL`), publishes each event to Kafka, and sets `published_at = NOW()`.
+3. The background relay queries `outbox_events` using `idx_outbox_events_unpublished` (`WHERE published_at IS NULL`), publishes each event to Kafka, and sets `published_at` only after a successful synchronous produce. A crash before transaction commit may publish duplicates.
+
+## Tables in `notification_db`
+
+The service embeds its own migration under `services/notification-service/migrations/`. Notification storage has no foreign keys into `account_db`, which keeps the service database independently deployable.
+
+### `audit_logs`
+
+Stores an immutable audit record for each supported event. `source_event_id` uses the format `account-service:{outbox id}` and is unique so redelivery is safe.
+
+| Column | Type | Nullable | Default | Constraints |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | No | sequence | Primary key |
+| `source_event_id` | `TEXT` | No | | `UNIQUE` |
+| `event_type` | `TEXT` | No | | |
+| `actor_user_id` | `UUID` | No | | |
+| `entity_type` | `TEXT` | No | | |
+| `entity_id` | `UUID` | No | | |
+| `payload` | `JSONB` | No | | Original event JSON |
+| `occurred_at` | `TIMESTAMPTZ` | No | | Source event time |
+| `recorded_at` | `TIMESTAMPTZ` | No | `NOW()` | Database record time |
+
+### `notifications`
+
+Stores user-visible transfer notification text. Amounts are preserved as strings when rendered.
+
+| Column | Type | Nullable | Default | Constraints |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `BIGSERIAL` | No | sequence | Primary key |
+| `source_event_id` | `TEXT` | No | | `UNIQUE` |
+| `user_id` | `UUID` | No | | |
+| `type` | `TEXT` | No | | |
+| `title` | `TEXT` | No | | |
+| `body` | `TEXT` | No | | |
+| `read_at` | `TIMESTAMPTZ` | Yes | | Null until read |
+| `created_at` | `TIMESTAMPTZ` | No | `NOW()` | |
+
+## Notification Indexes
+
+| Index | Definition | Reason |
+| :--- | :--- | :--- |
+| `idx_notifications_user_created_at` | `(user_id, created_at DESC)` | Supports a user's notification feed ordered newest-first without sorting all notification rows. |
+
+Each migration includes table and key-column comments plus a SQL reason comment directly above every explicit index.

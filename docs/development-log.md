@@ -146,3 +146,45 @@ Scaffolded the Vue 3 + TypeScript strict + Vite + Pinia + Vue Router + Tailwind 
   - `npm run lint` (`oxlint` 0 warnings/errors + `eslint`), `npm run type-check` (`vue-tsc --build`), `npm run test` (6 test files, 52/52 tests passed), `npm run build` (built in 686ms, main `index-*.js` 105.77 kB / gzip 41.20 kB).
   - `cp .env.example .env && docker compose up -d --build --wait`, `/app/seed`, and `npm run dev` in background: `curl -X POST http://localhost:5173/api/v1/auth/login` returned `200` with Alice's JWT.
   - Stopped dev server, ran `docker compose down -v`, and removed `.env`.
+
+## Step 5: Kafka Events, Outbox Relay, and Notification Service
+
+### Summary
+
+Added a bounded Apache Kafka 4.4.0 single-node KRaft broker and idempotent topic initializer to Compose. Implemented the `account-service` franz-go outbox relay with `SKIP LOCKED`, synchronous all-acks production, retry backoff, and graceful cancellation. Added a separately built `notification-service` with embedded migrations, a manual-commit consumer, poison-event DLQ handling, and idempotent audit and notification writes.
+
+### Details
+
+- **Kafka and Compose:**
+  - Added `kafka` using pinned `apache/kafka:4.4.0`, KRaft without ZooKeeper, a named `kafka_data` volume, 512 MiB maximum heap, 768 MiB container limit, 24-hour log retention, replication factor one for Kafka internal topics, and auto topic creation disabled.
+  - The broker listener is internal at `kafka:9092`; no Kafka port is published to the host. The Compose network uses PLAINTEXT with no authentication for local development only.
+  - `kafka-init` waits for broker health and creates `transaction-events` (3 partitions) and `transaction-events.dlq` (1 partition) idempotently. `account-service` has no Kafka `depends_on`, so database-backed transfer writes remain available during broker outages.
+- **Account outbox relay:**
+  - Added franz-go (`github.com/twmb/franz-go/pkg/kgo`) and runtime options `KAFKA_BROKERS`, `KAFKA_TOPIC` (default `transaction-events`), `OUTBOX_POLL_INTERVAL` (default `500ms`), and `OUTBOX_BATCH_SIZE` (default `100`).
+  - `internal/outbox` uses `OutboxStore` and `Publisher` interfaces. In a PostgreSQL transaction it selects unpublished rows by id with `FOR UPDATE SKIP LOCKED`, synchronously publishes records with all acknowledgements and idempotent producer behavior, sets `published_at` only after successful produce, then commits. The key is payload `fromAccountId`; headers are `event_id` and `event_type`.
+  - Relay failures are logged and retried with exponential backoff capped at 30 seconds. The relay stops and is awaited on shutdown. At-least-once delivery means a crash between produce and database commit may republish the batch, so consumers must be idempotent. The existing partial index on unpublished outbox rows supports this poll.
+  - Account `/healthz` remains independent of Kafka. The account service starts without waiting for a healthy broker and stores transfers in the transactional outbox during broker outages.
+- **Notification service:**
+  - Added `services/notification-service` as an independent Go module with JSON `slog`, pgxpool, embedded startup migrations, consumer, audit and notification repositories, and a health-only HTTP endpoint on `127.0.0.1:8081`.
+  - Its KRaft consumer group is `notification-service`; auto-commit is disabled. Supported version 1 `transfer.completed` events insert `audit_logs` and `notifications` with `ON CONFLICT (source_event_id) DO NOTHING` in one PostgreSQL transaction. The source id is `account-service:{outbox id}`. Offsets commit synchronously only after database commit.
+  - Unknown event types log at debug and commit. Malformed records and unsupported versions go to `transaction-events.dlq` with an `error` header, then commit. Transient processing or database failures leave offsets uncommitted and retry with capped backoff. Notification amounts stay strings.
+  - `notification_db` migrations create and comment `audit_logs` and `notifications`; the `(user_id, created_at DESC)` index supports a user's newest-first feed. Docker uses a CGO-free multi-stage build, non-root runtime, 64 MiB limit, read-only root, dropped capabilities, and loopback-only host binding.
+- **Focused unit tests:**
+  - Account relay tests cover ID ordering, publish-before-mark sequencing, produce failure and retry, store failure without duplicate publish within a cycle, and cancellation.
+  - Notification tests cover valid events, duplicate delivery, malformed JSON and UUID, unsupported versions, unknown event types, store failure without offset commit, and string-preserving notification formatting.
+- **Commands run and verification output:**
+  - `cd services/account-service && go vet ./... && go vet -tags integration ./... && go test ./...` -> all commands exited `0`; tests passed in `internal/account`, `auth`, `beneficiary`, `config`, `httpx`, `money`, `outbox`, `transaction`, and `user`. Other packages reported `[no test files]`.
+  - `cd services/notification-service && go vet ./... && go test ./...` -> both commands exited `0`; tests passed in `internal/consumer` and `internal/notification`. Other packages reported `[no test files]`.
+  - `docker compose config --quiet` -> exited `0`.
+  - `cp .env.example .env && docker compose up -d --build --wait` -> both Go images built; `postgres`, `redis`, `kafka`, `account-service`, and `notification-service` reached `healthy`; `kafka-init` exited `0`.
+  - `docker compose exec -T account-service /app/seed` -> `{"level":"INFO","msg":"seed completed","users_upserted":4,"accounts_created":3,"beneficiaries_created":6,"transactions_created":8}`.
+  - `docker compose ps -a` -> five long-running services healthy; `kafka-init` `Exited (0)`. `kafka-topics.sh --list` -> `__consumer_offsets`, `transaction-events`, `transaction-events.dlq`.
+  - `docker stats --no-stream` -> final clean stack: notification-service `11.7MiB / 64MiB`, account-service `15.2MiB / 64MiB`, Postgres `15.68MiB / 256MiB`, Redis `15.67MiB / 96MiB`, Kafka `186.5MiB / 768MiB`. Sum of displayed memory: `244.75 MiB` (about `245 MiB`). The one-shot `kafka-init` container had exited successfully and is not included in `docker stats`.
+  - Happy path: Alice login returned a token; `POST /api/v1/transfers` returned `201` with amount `"1250.50"`. After 3 seconds, SQL showed `outbox_events` id `1` published, `audit_logs.source_event_id` and `notifications.source_event_id` as `account-service:1`, and body `NPR 1250.50 sent to Ramesh Adhikari (ref AX20261204R7APDP9R)`. `kafka-consumer-groups.sh --describe --group notification-service` showed lag `0` for all three partitions.
+  - Kafka outage: `docker compose stop kafka`; two transfers both returned `201`; account `/healthz` returned `200`; SQL showed exactly two outbox rows with `published_at IS NULL`. After Kafka restart, both became published and total audit and notification rows each increased by two.
+  - Redelivery: stopping `notification-service`, resetting `notification-service` offsets to earliest, and starting it again left audit and notification row counts unchanged (`3` before and `3` after in the final outage/replay run). Consumer group lag returned to `0`.
+  - Poison record: piped `not-json` to `kafka-console-producer.sh` on `transaction-events`; the DLQ consumer displayed `error:decode event JSON: invalid JSON` and `not-json`. A later transfer returned `201` and both notification tables gained exactly one row.
+  - Health checks: `notification-service /healthz` returned `200 {"status":"ok"}` with dependencies available and `503 {"status":"unavailable","dependencies":{"postgres":"ok","kafka":"failed"}}` with Kafka stopped; `account-service /healthz` remained `200`.
+  - **Gotcha:** Recreating Kafka while leaving the account producer alive can leave that existing producer with stale topic metadata. The clean-stack verification starts both services after the broker and topic initializer, and a restarted producer recovered the pending outbox batch.
+  - Final clean-stack health output: `curl -i http://127.0.0.1:8081/healthz` returned `HTTP/1.1 200 OK` and `{"status":"ok"}`; account `/healthz` returned `200` and `{"status":"ok"}`. `docker compose ps -a` showed all five long-running services `healthy` and `kafka-init` `Exited (0)`. Final group describe showed partition lags `0`, `0`, and `0`.
+  - **Cleanup:** `docker compose down -v && rm -f .env` -> removed all six containers, the Compose network, `aurixpay_postgres_data`, `aurixpay_kafka_data`, and the temporary `.env`.

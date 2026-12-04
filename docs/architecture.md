@@ -1,49 +1,54 @@
 # Architecture Overview
 
-> **Status:** Draft, updated as the system is built.
+**TL;DR:** `account-service` commits completed transfers and their events together in `account_db`. A polling outbox relay publishes to single-node KRaft Kafka, and `notification-service` stores each supported event in `notification_db` before committing its Kafka offset. Delivery is at least once, with database uniqueness making consumer redelivery idempotent.
 
-**TL;DR:** AurixPay Lite runs PostgreSQL (`account_db` and `notification_db`), Redis, `account-service` (auth, cached dashboard, beneficiaries CRUD, concurrency-safe transfers with outbox writes, paginated history), and a Vue 3 customer SPA (`frontend/`) talking to `/api` through Vite's same-origin dev proxy. Staff workflows, `notification-service`, Kafka, and OpenSearch remain Planned.
+## Components
 
-## Current vs Planned Components
-
-| Component | Role | Current Status |
+| Component | Responsibility | Local endpoint |
 | :--- | :--- | :--- |
-| PostgreSQL (`postgres:16-alpine`) | Primary relational store (`account_db`, `notification_db`) | Running in `docker-compose.yml`; `account_db` schema migrated |
-| Redis (`redis:7-alpine`) | Dashboard cache (`dashboard:{userID}`, 60s TTL) and `/healthz` | Running and integrated for dashboard cache-aside; rate limiting Planned |
-| `account-service` (Go) | Auth, dashboard, beneficiaries, transfers, history, staff review, outbox relay | Auth and customer endpoints active; flagging, staff review, and outbox relay Planned |
-| `frontend` (Vue 3) | Customer dashboard, beneficiaries, send money, history, login, staff placeholder | Customer views active locally (`npm run dev` on `:5173`); staff screens and search UI Planned |
-| `notification-service` (Go) | Consumes transfer/review events and stores notifications in `notification_db` | Empty folder; implementation Planned |
-| Kafka | Event bus between `account-service` outbox relay and consumers | Planned |
-| OpenSearch | Full-text search and filtering index for transactions | Planned |
+| PostgreSQL | Separate `account_db` and `notification_db` databases | `127.0.0.1:5432` |
+| Redis | Dashboard cache for `account-service` | `127.0.0.1:6379` |
+| `account-service` | Auth, customer endpoints, transfers, outbox relay | `127.0.0.1:8080` |
+| Kafka | Single-node KRaft broker and event topics | Internal `kafka:9092`, no host port |
+| `notification-service` | Consumer group, audit and notification writes, health | `127.0.0.1:8081` |
+| Vue frontend | Customer SPA, run locally with Vite | `localhost:5173` |
 
-## System Diagram
+Compose runs Kafka 4.4.0 with a 768 MiB memory limit and a named data volume. Kafka's PLAINTEXT listener is private to the Compose network for local development. The initializer creates `transaction-events` with three partitions and `transaction-events.dlq` with one partition. Automatic topic creation is disabled.
+
+## Completed Transfer Event Flow
 
 ```mermaid
 flowchart LR
-    UI["Vue 3 Frontend (:5173)"] -->|"Same-origin /api"| PROXY["Vite Dev Proxy"]
-    PROXY -->|"HTTP 127.0.0.1:8080"| ACCT["account-service (Go)"]
-    ACCT -->|"pgxpool + FOR SHARE/UPDATE + Outbox TX"| PG_ACCT[("PostgreSQL: account_db")]
-    ACCT -->|"Cache-Aside / Post-Commit DEL"| REDIS[("Redis 7")]
-    ACCT -->|"Outbox Relay (Planned)"| KAFKA["Kafka (Planned)"]
-    KAFKA -->|"Consume Events"| NOTIF["notification-service (Go, Planned)"]
-    NOTIF -->|"SQL (Planned)"| PG_NOTIF[("PostgreSQL: notification_db")]
-    KAFKA -->|"Index Events (Planned)"| OS[("OpenSearch (Planned)")]
-    ACCT -.->|"Search Queries (Planned)"| OS
+    API["POST /api/v1/transfers"] --> TX["Postgres transaction"]
+    TX --> ACCT[("account_db: accounts, transactions")]
+    TX --> OUTBOX[("outbox_events")]
+    OUTBOX --> RELAY["Polling outbox relay"]
+    RELAY -->|synchronous, acks=all| TOPIC["Kafka: transaction-events"]
+    TOPIC --> CONSUMER["notification-service group"]
+    CONSUMER -->|one DB transaction| AUDIT[("notification_db: audit_logs")]
+    CONSUMER -->|same DB transaction| NOTIFS[("notification_db: notifications")]
+    CONSUMER -->|after DB commit| OFFSET["Kafka offset commit"]
+    CONSUMER -->|malformed or unsupported| DLQ["transaction-events.dlq"]
 ```
 
-## Frontend Structure and Proxy Request Flow
+### Transfer and relay
 
-- `src/api/`: Native `fetch` wrapper (`http.ts`) plus resource modules (`auth.ts`, `account.ts`, `beneficiaries.ts`, `transactions.ts`) and TypeScript response interfaces matching backend JSON (`types.ts`).
-- `src/stores/auth.ts`: Pinia store persisting `{ token, user }` in `sessionStorage` only.
-- `src/router/index.ts`: Guards enforce authentication, guest-only `/login`, and `meta.role` (redirecting `staff` users to `/staff` placeholder).
-- `src/utils/money.ts`: Strict string and `BigInt` minor-unit validation, formatting, and balance comparison without floating point.
-- `src/components/` & `src/views/`: `AppShell` responsive nav, accessible base controls, and customer views (`/login`, `/dashboard`, `/beneficiaries`, `/send`, `/history`).
-- **Request flow:** Views call `api/*` using relative `/api/v1/...` paths -> Vite's `server.proxy` forwards `/api` to `http://127.0.0.1:8080` (same-origin, no CORS needed) -> `http.ts` attaches `Authorization: Bearer <token>`, maps backend error envelopes to `ApiError`, and triggers `onUnauthorized` on authenticated `401` responses to clear `sessionStorage` and redirect to `/login`.
+`account-service` locks the beneficiary and sender account, debits the sender, inserts the completed transaction and inserts its version 1 `transfer.completed` event into `outbox_events` in one PostgreSQL transaction. A rollback therefore preserves both the prior balance and the absence of an event. Amounts remain decimal strings in the payload.
 
-## `account-service` Layers and Transfer Flow
+The relay polls every 500 ms by default. In one database transaction it selects unpublished rows in ascending id order using `FOR UPDATE SKIP LOCKED`, produces the batch synchronously with an idempotent franz-go producer and all acknowledgements, then sets `published_at` only after successful produce. The partial index on `(id) WHERE published_at IS NULL` supports this query. `SKIP LOCKED` lets concurrent relay workers claim other rows without waiting on rows already locked by another worker.
 
-`account-service` enforces `handler -> service -> repository` (`config`, `platform`, `httpx`, `auth`, `money`, `user`, `account`, `beneficiary`, `transaction`):
+The Kafka message key is `fromAccountId`, preserving ordering for one account within its partition. Headers carry `event_id` and `event_type`. Delivery is at least once: a crash after Kafka accepts a batch but before the database transaction commits can cause that batch to be produced again. Consumers must therefore be idempotent. `account-service` health checks Postgres and Redis only, not Kafka, so transfers continue to commit outbox rows while the broker is unavailable.
 
-1. **Request Validation:** Validates `beneficiaryId` (UUID), `amount` (`int64` paisa), and `note` (<= 255 chars), returning `400 VALIDATION_FAILED` on invalid input.
-2. **Atomic Transaction (`TxRunner.WithinTx`):** Locks beneficiary first (`SELECT ... FOR SHARE`), locks sender account (`SELECT ... FOR UPDATE`), checks balance (`422 INSUFFICIENT_FUNDS`), debits account, inserts `transactions` (`completed`, copied beneficiary fields, savepoint reference retry), and writes `outbox_events` (`version: 1`).
-3. **Cache Strategy:** `GET /api/v1/dashboard` reads Redis `dashboard:{userID}` (60s TTL) with Postgres fallback; `transaction.Service` calls `DEL` only after commit using `context.WithoutCancel(ctx)` with a 2-second timeout.
+### Notification consumer
+
+`notification-service` consumes `transaction-events` as group `notification-service` with automatic offset commits disabled. A supported `transfer.completed` version 1 record creates `audit_logs` and `notifications` together, with unique `source_event_id` values in the form `account-service:{outbox id}`. Both inserts use `ON CONFLICT DO NOTHING`, so replay cannot duplicate either row. The amount is interpolated as a string, without floating-point conversion.
+
+The consumer synchronously commits an offset only after the database transaction succeeds. A transient database or Kafka error leaves the offset uncommitted and processing retries with capped backoff. Unknown event types are logged at debug level and committed. Malformed JSON or an unsupported version is published to the DLQ with an error header, then committed so a poison record cannot block the partition. `notification-service` health checks Postgres and a Kafka ping within two seconds; it reports the failed dependency.
+
+## Existing Customer Frontend
+
+The Vue 3 frontend runs locally and uses Vite's `/api` proxy to reach `account-service`. Its auth store, role guards, customer views, and string plus `BigInt` money helpers remain independent of the event pipeline. The frontend is not part of Docker Compose.
+
+## Planned
+
+OpenSearch indexing, staff review endpoints and review events, notification read APIs, DLQ replay tooling, and a notification UI are not implemented.

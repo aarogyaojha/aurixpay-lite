@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified baseline assumptions, current limitations, and future improvements as of Step 4. Only facts true of the current repository state are listed.
+**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5. Only facts true of the implemented repository state are listed.
 
 ## Assumptions
 
@@ -9,6 +9,10 @@
 - **Dummy local users and demo seed history:** The system is seeded with local `customer` and `staff` records (`alice@aurix.test`, `bob@aurix.test`, `carol@aurix.test`, `staff@aurix.test`). Alice's 8 seeded historical transactions are demo data for dashboard and pagination display and do not reconcile with her `50000.00 NPR` opening balance.
 - **No real bank integration:** Transfers settle immediately inside `account_db` with no external banking rails, clearing networks, or payment gateways.
 - **Local Docker Compose environment:** Services run on an 8 GB RAM development laptop with ports bound to `127.0.0.1`.
+- **Local Kafka security:** Kafka uses PLAINTEXT inside the private Compose network with no authentication. This is a local-development trade-off, not a production security configuration.
+- **Single broker:** Kafka runs as one KRaft broker with replication factor one, so broker or host failure has no replica failover.
+- **Outbox latency:** The relay polls every 500 ms by default. Published transfer events are normally delivered within a poll cycle plus Kafka and consumer processing time.
+- **Shared development database user:** Both services use the same PostgreSQL user in local Compose, but connect to separate `account_db` and `notification_db` databases.
 
 ## Known Limitations
 
@@ -23,7 +27,9 @@
 - **JWT role propagation delay:** `Authenticate` and `RequireRole` read the user's `role` directly from the JWT claims rather than querying Postgres on every request, so a role change applies only after the token expires (default 60 minutes).
 - **Cache-aside staleness bounded by TTL:** A concurrent `GET /api/v1/dashboard` that reads Postgres just before a transfer commits can still write pre-commit data to Redis after the post-commit `DEL`; staleness is bounded by the 60-second TTL.
 - **Local Compose security trade-offs:** `redis` passes `--requirepass` in container command arguments (local development only), `DATABASE_URL` uses `sslmode=disable` inside the private Compose network, and `env_file: .env` passes all `.env` variables to `account-service`.
-- **Staff review, search, and async pipeline still Planned:** Rule-based flagging, staff approval endpoints, OpenSearch search (`q` parameter), Kafka outbox relay, `notification-service`, and the Vue 3 frontend are not built yet.
+- **No DLQ replay tooling:** Poison events are sent to `transaction-events.dlq` and committed on the source topic; replay is manual.
+- **No notification API or UI yet:** `notification-service` persists notifications, but does not expose a read or mark-as-read endpoint, and the frontend does not show them.
+- **Staff review and search are Planned:** Rule-based flagging, staff approval endpoints, and OpenSearch search (`q` parameter) are not built yet.
 - **Postgres init scripts run once per volume:** `docker/postgres/init/01-create-notification-db.sql` runs only when the `postgres_data` volume is created empty.
 - **Manual `.env` setup:** `docker compose up -d` fails unless `.env` exists in the repository root (copied from `.env.example`), because `docker-compose.yml` intentionally forbids hardcoded credential fallbacks.
 
@@ -32,4 +38,4 @@
 - Add `Idempotency-Key` handling (stored in Redis or Postgres) for `POST /api/v1/transfers` to make client retries safe.
 - Add Redis-backed rate limiting on `POST /api/v1/auth/login` and token revocation or refresh-token rotation if sessions grow longer.
 - Switch from HS256 to RS256/EdDSA with JWKS if multiple microservices need independent stateless token verification.
-- Add Kafka outbox relay, `notification-service`, OpenSearch transaction indexing/search, staff review workflow, and Vue 3 frontend.
+- Add DLQ replay tooling, notification read APIs and UI, OpenSearch transaction indexing/search, and the staff review workflow.

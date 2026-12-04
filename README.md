@@ -1,6 +1,6 @@
 # AurixPay Lite
 
-**TL;DR:** AurixPay Lite is a digital-payments monorepo with `account-service` (Go), a Vue 3 customer frontend, PostgreSQL, and Redis; staff workflows, Kafka, and OpenSearch are Planned. Steps 1 through 4 are complete covering infrastructure, authentication, customer backend endpoints, and the responsive Vue 3 customer web app.
+**TL;DR:** AurixPay Lite is a digital-payments monorepo with `account-service`, a Kafka outbox relay, `notification-service`, PostgreSQL, Redis, and a Vue 3 customer frontend. Step 5 adds local single-node KRaft Kafka and at-least-once transfer event processing; staff workflows and OpenSearch remain Planned.
 
 ## Prerequisites
 
@@ -17,11 +17,13 @@
    cp .env.example .env
    ```
 
-2. Build and start PostgreSQL, Redis, and `account-service` (migrations run automatically on server start):
+2. Build and start PostgreSQL, Redis, Kafka, both Go services, and the one-shot Kafka topic initializer:
 
    ```bash
    docker compose up -d --build --wait
    ```
+
+   Both Go services run embedded migrations on startup. Kafka uses PLAINTEXT only inside the private local Compose network.
 
 3. Seed development users and customer accounts (idempotent; safe to run repeatedly):
 
@@ -29,10 +31,11 @@
    docker compose exec account-service /app/seed
    ```
 
-4. Verify backend health:
+4. Verify service health:
 
    ```bash
    curl http://127.0.0.1:8080/healthz
+   curl http://127.0.0.1:8081/healthz
    ```
 
 5. Start the Vue 3 frontend dev server (proxies `/api` to `http://127.0.0.1:8080`):
@@ -45,7 +48,17 @@
 
    Open `http://localhost:5173` in your browser.
 
-6. Stop services (add `-v` to wipe database volumes so Postgres init scripts can re-run):
+6. Inspect Kafka events and notification tables:
+
+   ```bash
+   docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+     --bootstrap-server kafka:9092 --topic transaction-events --from-beginning
+   docker compose exec postgres psql -U aurixpay -d notification_db \
+     -c 'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 10' \
+     -c 'SELECT * FROM notifications ORDER BY id DESC LIMIT 10'
+   ```
+
+7. Stop services (add `-v` to wipe database and Kafka volumes so Postgres init scripts can re-run):
 
    ```bash
    docker compose down
@@ -57,7 +70,7 @@
 aurixpay-lite/
 ├── .env.example                                  # Placeholder env vars for local Compose and binaries
 ├── .gitignore                                    # Ignores .env, certs, logs, build outputs, IDE & AI files
-├── docker-compose.yml                            # Compose stack (postgres, redis, account-service)
+├── docker-compose.yml                            # Compose stack (postgres, redis, KRaft Kafka, both Go services)
 ├── docker/
 │   └── postgres/
 │       └── init/
@@ -94,14 +107,18 @@ aurixpay-lite/
     │       ├── embed.go                          # Exposes embedded *.sql files via embed.FS
     │       ├── 000001_init.up.sql                # Initial account_db schema, indexes, and comments
     │       └── 000001_init.down.sql              # Reverts 000001_init.up.sql
-    └── notification-service/                     # Planned: Kafka consumer and notification worker
+    └── notification-service/
+        ├── Dockerfile                             # CGO-free multi-stage build and non-root runtime
+        ├── cmd/server/                            # Kafka group consumer, health server, migrations, shutdown
+        ├── internal/                               # Consumer, audit, notification, config, platform, and health layers
+        └── migrations/                             # Embedded notification_db schema
 ```
 
 ## API Endpoints (`account-service`)
 
 | Method & Path | Auth & Role | Purpose | Status |
 | :--- | :--- | :--- | :--- |
-| `GET /healthz` | Public | Checks Postgres and Redis connectivity (2s timeout) | Active |
+| `GET /healthz` | Public | Checks Postgres and Redis connectivity (2s timeout), independent of Kafka | Active |
 | `POST /api/v1/auth/login` | Public | Authenticates email/password and returns Bearer JWT | Active |
 | `GET /api/v1/auth/me` | Bearer JWT | Returns current authenticated user profile | Active |
 | `GET /api/v1/dashboard` | Customer JWT | Returns account summary, balance, and last 5 transfers (cached 60s) | Active |
@@ -111,6 +128,16 @@ aurixpay-lite/
 | `POST /api/v1/transfers` | Customer JWT | Debits account, inserts transaction and outbox event atomically | Active |
 | `GET /api/v1/transactions` | Customer JWT | Paginated customer transfer history (`page`, `pageSize`) | Active |
 | Staff review & search endpoints | Staff JWT | Flagged transfer queue, approval, and OpenSearch queries | Planned |
+
+## Local Services
+
+| Service | Host port | Health |
+| :--- | :--- | :--- |
+| `account-service` | `127.0.0.1:8080` | Postgres and Redis |
+| `notification-service` | `127.0.0.1:8081` | Postgres and Kafka |
+| PostgreSQL | `127.0.0.1:5432` | `account_db` and `notification_db` |
+| Redis | `127.0.0.1:6379` | Dashboard cache |
+| Kafka | No host port | Internal broker at `kafka:9092` |
 
 ## Status Checklist
 
@@ -122,17 +149,18 @@ aurixpay-lite/
 - [x] Fund transfers with concurrency-safe balance debit and unique reference (`POST /api/v1/transfers` with `FOR SHARE`/`FOR UPDATE` locks and outbox + Send money view)
 - [ ] Rule-based transfer flagging and staff review/approval workflow (Planned)
 - [ ] Transaction history, filtering, and search via OpenSearch (SQL pagination backend + History view done; OpenSearch search Planned)
-- [ ] Asynchronous transfer and review notifications via transactional outbox and Kafka (`outbox_events` written on transfer; Kafka relay and `notification-service` Planned)
+- [x] Asynchronous completed-transfer events via transactional outbox, Kafka, and idempotent notification consumer (review notifications Planned)
 
 ### Technical Requirements
 
-- [ ] Go backend services (`account-service` customer backend done; flagging/staff endpoints and `notification-service` Planned)
+- [x] Go backend services (`account-service` customer backend and `notification-service` event consumer; flagging/staff endpoints Planned)
 - [x] Vue 3 frontend (customer views, auth store, router guards, API wrapper, and BigInt money utils done; staff screens and search UI Planned)
-- [ ] PostgreSQL schema and migrations (`000001_init` and embedded startup runner done; `notification_db` schema Planned)
+- [x] PostgreSQL schema and migrations (embedded startup migrations for `account_db` and `notification_db`)
 - [x] Redis integration for caching and rate limiting (`dashboard:{userID}` cache with 60s TTL and fallback active; login rate limiting Planned)
-- [ ] Kafka event streaming and outbox relay (Planned)
+- [x] Kafka event streaming and outbox relay (completed transfer events)
+- [x] `notification-service` audit and notification persistence
 - [ ] OpenSearch indexing and search queries (Planned)
-- [ ] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, and `account-service` running with `mem_limit`; Kafka, OpenSearch, `notification-service`, and `frontend` container Planned)
+- [x] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, KRaft Kafka, both Go services; bounded container memory)
 - [x] Automated unit and integration tests (Go unit/handler + `-tags integration` tests and Vitest frontend unit/component tests)
 
 ## Test Credentials
@@ -153,7 +181,16 @@ Run static analysis, unit/HTTP tests, and integration tests for `account-service
 ```bash
 cd services/account-service
 go vet ./...
-go test ./... -v
+go test ./...
+go vet -tags integration ./...
+```
+
+Run static analysis and unit tests for `notification-service`:
+
+```bash
+cd services/notification-service
+go vet ./...
+go test ./...
 ```
 
 Run the Postgres integration tests against a running Compose PostgreSQL instance:

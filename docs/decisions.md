@@ -1,6 +1,6 @@
 # Architecture and Design Decisions
 
-**TL;DR:** This log records key infrastructure, schema, security, concurrency, frontend, and stack decisions made across Steps 1 to 4 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
+**TL;DR:** This log records infrastructure, schema, security, concurrency, frontend, and event-pipeline decisions made through Step 5 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
 
 ## 1. Single Postgres Container with Two Databases
 
@@ -11,8 +11,8 @@
 ## 2. Transactional Outbox (`outbox_events`)
 
 - **Context:** Transfers must update balances and emit events to Kafka reliably without distributed two-phase commits.
-- **Decision:** Store domain events in `outbox_events` inside `account_db` within the same PostgreSQL transaction as balance and `transactions` writes, and relay unpublished rows asynchronously (`Planned`; rows are written today, nothing publishes them to Kafka yet).
-- **Consequence:** Guarantees at-least-once event publication once the relay is built and prevents lost notifications if Kafka is briefly unavailable; downstream consumers must handle idempotent event processing.
+- **Decision:** Store completed-transfer events in `outbox_events` inside `account_db` within the same PostgreSQL transaction as balance and `transactions` writes. A polling relay publishes unpublished rows synchronously and marks them published only after Kafka acknowledges the batch.
+- **Consequence:** Preserves events while Kafka is down and gives at-least-once delivery. A crash between produce and database commit can republish a batch, so consumers must be idempotent.
 
 ## 3. Copy Beneficiary Name and Account Number onto `transactions`
 
@@ -40,8 +40,8 @@
 
 ## 7. Container Memory Limits for an 8 GB Laptop
 
-- **Context:** Running Postgres, Redis, and later Kafka, OpenSearch, Go services, and Vite on an 8 GB RAM host risks OOM kills if containers grow unbounded.
-- **Decision:** Cap `postgres` at `256m` (`mem_limit: 256m`) and `redis` at `96m` (`mem_limit: 96m` plus `--maxmemory 64mb --maxmemory-policy allkeys-lru`).
+- **Context:** Running Postgres, Redis, Kafka, Go services, and Vite on an 8 GB RAM host risks OOM kills if containers grow unbounded.
+- **Decision:** Cap `postgres` at `256m`, `redis` at `96m`, Kafka at `768m` with a 512 MiB maximum heap, and each Go service at `64m`.
 - **Consequence:** Predictable memory footprint with bounded Redis cache eviction; heavy bulk queries or large datasets will require tuning or higher limits on larger machines.
 
 ## 8. Go Backend Services and Vue 3 Frontend
@@ -139,3 +139,57 @@
 - **Context:** `GET /api/v1/transactions` currently supports plain SQL `LIMIT/OFFSET` pagination without a `q` search query parameter.
 - **Decision:** Defer the search input on `/history` until the OpenSearch indexing and query backend step is built.
 - **Consequence:** Keeps the UI honest to existing backend capabilities and avoids dead or client-filtered search behavior over paginated slices.
+
+## 24. Polling Outbox Relay Instead of CDC
+
+- **Context:** Completed transfer events must reach Kafka without coupling a database commit to broker availability or adding a change-data-capture platform.
+- **Decision:** Poll `outbox_events` in small batches using row locks, `SKIP LOCKED`, and a partial unpublished-row index.
+- **Consequence:** The service remains available during broker outages and has bounded default relay latency of 500 ms. Polling adds database reads and does not provide sub-millisecond delivery.
+
+## 25. At-Least-Once Delivery with an Idempotent Consumer
+
+- **Context:** A process can crash after Kafka accepts records but before the outbox transaction commits.
+- **Decision:** Set `published_at` only after a synchronous produce succeeds, then commit the database transaction. Uniqueness constraints and `ON CONFLICT DO NOTHING` make consumer writes idempotent.
+- **Consequence:** Events are not lost on producer failures, but a crash in the produce-to-commit window can yield duplicates.
+
+## 26. Kafka Message Key by Sender Account
+
+- **Context:** Events from one account should remain ordered while using more than one topic partition.
+- **Decision:** Use payload `fromAccountId` as the Kafka message key.
+- **Consequence:** All events for an account are routed to one partition, while different accounts can be processed in parallel.
+
+## 27. Three Partitions for `transaction-events`
+
+- **Context:** The event topic should permit parallel consumer work while remaining small for local development.
+- **Decision:** Create `transaction-events` with three partitions and replication factor one.
+- **Consequence:** Supports up to three active consumer assignments for this topic; a single broker provides no replica failover.
+
+## 28. Poison Events Go to a Dead-Letter Topic
+
+- **Context:** Malformed JSON and unsupported payload versions must not block a partition.
+- **Decision:** Publish the original record to `transaction-events.dlq` with an `error` header, then commit the source offset.
+- **Consequence:** Later records can proceed, but DLQ replay is a manual operation because no replay tooling exists.
+
+## 29. Commit Consumer Offset After Database Commit
+
+- **Context:** Committing Kafka first could lose an event if the database transaction fails.
+- **Decision:** Disable automatic offset commits and synchronously commit an offset only after the audit and notification transaction succeeds, or after a poison record is durably sent to the DLQ.
+- **Consequence:** A crash after database commit but before offset commit causes redelivery; unique source event identifiers prevent duplicate rows.
+
+## 30. franz-go and CGO-Free Go Builds
+
+- **Context:** Both services need a Kafka client without native build dependencies or a larger runtime image.
+- **Decision:** Use `github.com/twmb/franz-go/pkg/kgo` in both modules and build with `CGO_ENABLED=0`.
+- **Consequence:** Kafka support works in static Go builds without requiring CGO toolchains.
+
+## 31. Service-Specific Health Dependencies
+
+- **Context:** Kafka must not prevent transfers from being accepted and stored in the account outbox, while the consumer requires Kafka to function.
+- **Decision:** `account-service` health checks Postgres and Redis only. `notification-service` health checks Postgres and Kafka within a two-second timeout.
+- **Consequence:** The producer remains healthy during Kafka outages and the consumer reports its unavailable broker.
+
+## 32. Shared Topic for Future Event Types
+
+- **Context:** Additional domain events and consumer groups may be added without proliferating narrowly scoped topics.
+- **Decision:** Use `transaction-events` for current and future transaction-related event types, with each consumer group independently subscribing.
+- **Consequence:** Consumers must ignore and commit unknown event types for forward compatibility.
