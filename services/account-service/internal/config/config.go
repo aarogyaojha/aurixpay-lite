@@ -11,28 +11,30 @@ import (
 )
 
 const (
-	defaultHTTPPort           = "8080"
-	defaultJWTTTL             = 60 * time.Minute
-	defaultLogLevel           = "info"
-	minJWTSecretLen           = 32
-	defaultKafkaTopic         = "transaction-events"
-	defaultOutboxPollInterval = 500 * time.Millisecond
-	defaultOutboxBatchSize    = 100
+	defaultHTTPPort             = "8080"
+	defaultJWTTTL               = 60 * time.Minute
+	defaultLogLevel             = "info"
+	minJWTSecretLen             = 32
+	defaultKafkaTopic           = "transaction-events"
+	defaultOutboxPollInterval   = 500 * time.Millisecond
+	defaultOutboxBatchSize      = 100
+	defaultOutboxPublishTimeout = 10 * time.Second
 )
 
 // Config holds validated settings required by the account-service HTTP server.
 type Config struct {
-	HTTPPort           string
-	DatabaseURL        string
-	RedisAddr          string
-	RedisPassword      string
-	JWTSecret          string
-	JWTTTL             time.Duration
-	LogLevel           string
-	KafkaBrokers       string
-	KafkaTopic         string
-	OutboxPollInterval time.Duration
-	OutboxBatchSize    int
+	HTTPPort             string
+	DatabaseURL          string
+	RedisAddr            string
+	RedisPassword        string
+	JWTSecret            string
+	JWTTTL               time.Duration
+	LogLevel             string
+	KafkaBrokers         string
+	KafkaTopic           string
+	OutboxPollInterval   time.Duration
+	OutboxBatchSize      int
+	OutboxPublishTimeout time.Duration
 }
 
 // SeedConfig holds validated settings required by the database seed command.
@@ -96,6 +98,16 @@ func Load() (Config, error) {
 		}
 	}
 
+	outboxPublishTimeout := defaultOutboxPublishTimeout
+	if rawTimeout := strings.TrimSpace(os.Getenv("OUTBOX_PUBLISH_TIMEOUT")); rawTimeout != "" {
+		parsed, err := time.ParseDuration(rawTimeout)
+		if err != nil || parsed <= 0 {
+			errs = append(errs, errors.New("OUTBOX_PUBLISH_TIMEOUT must be a positive duration (for example 10s)"))
+		} else {
+			outboxPublishTimeout = parsed
+		}
+	}
+
 	// Secret length is checked strictly because weak HS256 keys enable offline brute-force attacks.
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if len(jwtSecret) < minJWTSecretLen {
@@ -128,17 +140,18 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		HTTPPort:           port,
-		DatabaseURL:        dbURL,
-		RedisAddr:          redisAddr,
-		RedisPassword:      os.Getenv("REDIS_PASSWORD"),
-		JWTSecret:          jwtSecret,
-		JWTTTL:             jwtTTL,
-		LogLevel:           logLevel,
-		KafkaBrokers:       kafkaBrokers,
-		KafkaTopic:         kafkaTopic,
-		OutboxPollInterval: outboxPollInterval,
-		OutboxBatchSize:    outboxBatchSize,
+		HTTPPort:             port,
+		DatabaseURL:          dbURL,
+		RedisAddr:            redisAddr,
+		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
+		JWTSecret:            jwtSecret,
+		JWTTTL:               jwtTTL,
+		LogLevel:             logLevel,
+		KafkaBrokers:         kafkaBrokers,
+		KafkaTopic:           kafkaTopic,
+		OutboxPollInterval:   outboxPollInterval,
+		OutboxBatchSize:      outboxBatchSize,
+		OutboxPublishTimeout: outboxPublishTimeout,
 	}, nil
 }
 

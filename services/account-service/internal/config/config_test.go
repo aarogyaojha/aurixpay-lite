@@ -33,8 +33,8 @@ func TestLoad(t *testing.T) {
 				if cfg.LogLevel != "info" {
 					t.Fatalf("expected default LogLevel info, got %q", cfg.LogLevel)
 				}
-				if cfg.KafkaTopic != "transaction-events" || cfg.OutboxPollInterval != 500*time.Millisecond || cfg.OutboxBatchSize != 100 {
-					t.Fatalf("unexpected outbox defaults: topic=%q interval=%v batch=%d", cfg.KafkaTopic, cfg.OutboxPollInterval, cfg.OutboxBatchSize)
+				if cfg.KafkaTopic != "transaction-events" || cfg.OutboxPollInterval != 500*time.Millisecond || cfg.OutboxBatchSize != 100 || cfg.OutboxPublishTimeout != 10*time.Second {
+					t.Fatalf("unexpected outbox defaults: topic=%q interval=%v batch=%d timeout=%v", cfg.KafkaTopic, cfg.OutboxPollInterval, cfg.OutboxBatchSize, cfg.OutboxPublishTimeout)
 				}
 			},
 		},
@@ -71,7 +71,7 @@ func TestLoad(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_PORT", "DATABASE_URL", "REDIS_ADDR", "REDIS_PASSWORD", "JWT_SECRET", "JWT_TTL", "LOG_LEVEL", "KAFKA_BROKERS", "KAFKA_TOPIC", "OUTBOX_POLL_INTERVAL", "OUTBOX_BATCH_SIZE"} {
+			for _, k := range []string{"HTTP_PORT", "DATABASE_URL", "REDIS_ADDR", "REDIS_PASSWORD", "JWT_SECRET", "JWT_TTL", "LOG_LEVEL", "KAFKA_BROKERS", "KAFKA_TOPIC", "OUTBOX_POLL_INTERVAL", "OUTBOX_BATCH_SIZE", "OUTBOX_PUBLISH_TIMEOUT"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

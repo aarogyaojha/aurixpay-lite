@@ -72,6 +72,13 @@ type fakePublisher struct {
 	observed func()
 }
 
+type contextBlockingPublisher struct{}
+
+func (contextBlockingPublisher) Publish(ctx context.Context, _ []Event) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func (p *fakePublisher) Publish(_ context.Context, events []Event) error {
 	p.calls++
 	p.events = append(p.events, events...)
@@ -81,9 +88,9 @@ func (p *fakePublisher) Publish(_ context.Context, events []Event) error {
 	return p.err
 }
 
-func newTestRelay(t *testing.T, store *fakeStore, publisher Publisher, interval time.Duration) *Relay {
+func newTestRelay(t *testing.T, store *fakeStore, publisher Publisher, interval, publishTimeout time.Duration) *Relay {
 	t.Helper()
-	relay, err := NewRelay(store, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)), interval, 100)
+	relay, err := NewRelay(store, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)), interval, 100, publishTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +100,7 @@ func newTestRelay(t *testing.T, store *fakeStore, publisher Publisher, interval 
 func TestCyclePublishesInIDOrder(t *testing.T) {
 	store := &fakeStore{events: []Event{{ID: 8}, {ID: 2}, {ID: 5}}}
 	publisher := &fakePublisher{}
-	if err := newTestRelay(t, store, publisher, time.Millisecond).cycle(context.Background()); err != nil {
+	if err := newTestRelay(t, store, publisher, time.Millisecond, time.Second).cycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := []int64{publisher.events[0].ID, publisher.events[1].ID, publisher.events[2].ID}
@@ -110,7 +117,7 @@ func TestCycleMarksPublishedOnlyAfterSuccessfulProduce(t *testing.T) {
 			t.Error("event was marked before produce returned")
 		}
 	}
-	relay := newTestRelay(t, store, publisher, time.Millisecond)
+	relay := newTestRelay(t, store, publisher, time.Millisecond, time.Second)
 	if err := relay.cycle(context.Background()); err == nil {
 		t.Fatal("expected produce error")
 	}
@@ -130,7 +137,7 @@ func TestCycleMarksPublishedOnlyAfterSuccessfulProduce(t *testing.T) {
 func TestCycleProduceFailureRetriesLater(t *testing.T) {
 	store := &fakeStore{events: []Event{{ID: 1}}}
 	publisher := &fakePublisher{err: errors.New("broker unavailable")}
-	relay := newTestRelay(t, store, publisher, time.Millisecond)
+	relay := newTestRelay(t, store, publisher, time.Millisecond, time.Second)
 	if err := relay.cycle(context.Background()); err == nil {
 		t.Fatal("expected first produce to fail")
 	}
@@ -143,10 +150,44 @@ func TestCycleProduceFailureRetriesLater(t *testing.T) {
 	}
 }
 
+func TestPublishTimeoutRollsBackAndLaterCyclePublishesSameRows(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 8}, {ID: 2}, {ID: 5}}}
+	relay := newTestRelay(t, store, contextBlockingPublisher{}, time.Millisecond, 30*time.Millisecond)
+
+	started := time.Now()
+	err := relay.cycle(context.Background())
+	if err == nil {
+		t.Fatal("expected publish timeout")
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("timed out cycle took %v, want under 1s", elapsed)
+	}
+	for _, event := range store.events {
+		if string(event.Payload) == "published" {
+			t.Fatalf("timed-out cycle marked event %d published", event.ID)
+		}
+	}
+
+	publisher := &fakePublisher{}
+	relay.publisher = publisher
+	if err := relay.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := []int64{publisher.events[0].ID, publisher.events[1].ID, publisher.events[2].ID}
+	if want := []int64{2, 5, 8}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("retry published ids = %v, want %v", got, want)
+	}
+	for _, event := range store.events {
+		if string(event.Payload) != "published" {
+			t.Fatalf("retry did not mark event %d published", event.ID)
+		}
+	}
+}
+
 func TestCycleStoreFailureDoesNotPublishTwice(t *testing.T) {
 	store := &fakeStore{events: []Event{{ID: 1}}, failMark: errors.New("database update failed")}
 	publisher := &fakePublisher{}
-	if err := newTestRelay(t, store, publisher, time.Millisecond).cycle(context.Background()); err == nil {
+	if err := newTestRelay(t, store, publisher, time.Millisecond, time.Second).cycle(context.Background()); err == nil {
 		t.Fatal("expected store error")
 	}
 	if publisher.calls != 1 {
@@ -159,7 +200,7 @@ func TestCycleStoreFailureDoesNotPublishTwice(t *testing.T) {
 
 func TestRelayStopsWhenContextCancelled(t *testing.T) {
 	store := &fakeStore{}
-	relay := newTestRelay(t, store, &fakePublisher{}, time.Hour)
+	relay := newTestRelay(t, store, &fakePublisher{}, time.Hour, time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := relay.Start(ctx)
 	cancel()

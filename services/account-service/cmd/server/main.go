@@ -57,6 +57,8 @@ func run() error {
 	kafkaClient, err := kgo.NewClient(
 		kgo.SeedBrokers(strings.Split(cfg.KafkaBrokers, ",")...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RecordDeliveryTimeout(cfg.OutboxPublishTimeout),
+		kgo.ProduceRequestTimeout(cfg.OutboxPublishTimeout),
 	)
 	if err != nil {
 		return fmt.Errorf("create Kafka producer: %w", err)
@@ -69,6 +71,7 @@ func run() error {
 		logger,
 		cfg.OutboxPollInterval,
 		cfg.OutboxBatchSize,
+		cfg.OutboxPublishTimeout,
 	)
 	if err != nil {
 		return fmt.Errorf("create outbox relay: %w", err)

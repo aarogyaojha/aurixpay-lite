@@ -46,17 +46,18 @@ type Publisher interface {
 
 // Relay polls an outbox and publishes rows to Kafka with at-least-once delivery.
 type Relay struct {
-	store     OutboxStore
-	publisher Publisher
-	logger    *slog.Logger
-	interval  time.Duration
-	batchSize int
-	startOnce sync.Once
-	done      chan struct{}
+	store          OutboxStore
+	publisher      Publisher
+	logger         *slog.Logger
+	interval       time.Duration
+	batchSize      int
+	publishTimeout time.Duration
+	startOnce      sync.Once
+	done           chan struct{}
 }
 
 // NewRelay constructs a relay using the configured polling interval and batch size.
-func NewRelay(store OutboxStore, publisher Publisher, logger *slog.Logger, interval time.Duration, batchSize int) (*Relay, error) {
+func NewRelay(store OutboxStore, publisher Publisher, logger *slog.Logger, interval time.Duration, batchSize int, publishTimeout time.Duration) (*Relay, error) {
 	if store == nil || publisher == nil {
 		return nil, errors.New("outbox store and publisher are required")
 	}
@@ -66,10 +67,21 @@ func NewRelay(store OutboxStore, publisher Publisher, logger *slog.Logger, inter
 	if batchSize <= 0 {
 		return nil, errors.New("outbox batch size must be positive")
 	}
+	if publishTimeout <= 0 {
+		return nil, errors.New("outbox publish timeout must be positive")
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Relay{store: store, publisher: publisher, logger: logger, interval: interval, batchSize: batchSize, done: make(chan struct{})}, nil
+	return &Relay{
+		store:          store,
+		publisher:      publisher,
+		logger:         logger,
+		interval:       interval,
+		batchSize:      batchSize,
+		publishTimeout: publishTimeout,
+		done:           make(chan struct{}),
+	}, nil
 }
 
 // Start runs polling until ctx is cancelled and returns a channel closed on exit.
@@ -125,7 +137,12 @@ func (r *Relay) cycle(ctx context.Context) error {
 		// At-least-once delivery is intentional: published_at is updated only after Kafka
 		// acknowledges the batch, so failed publishes remain available for retry. A crash
 		// after produce but before commit republishes this batch, so consumers must be idempotent.
-		if err := r.publisher.Publish(ctx, events); err != nil {
+		// Bound broker waits so a prolonged outage cannot pin this transaction and its
+		// row locks; the rollback leaves the batch available for the existing backoff retry.
+		publishCtx, cancel := context.WithTimeout(ctx, r.publishTimeout)
+		err = r.publisher.Publish(publishCtx, events)
+		cancel()
+		if err != nil {
 			return fmt.Errorf("publish events: %w", err)
 		}
 		ids := make([]int64, len(events))
