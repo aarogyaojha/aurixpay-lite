@@ -137,6 +137,40 @@ services:
     tmpfs:
       - /tmp
 
+  seed:
+    build:
+      context: ./services/account-service
+    entrypoint:
+      - /bin/sh
+      - -c
+      - /app/seed && /app/reindex && touch /tmp/seed-complete && sleep 10
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/account_db?sslmode=disable
+      OPENSEARCH_URL: ${OPENSEARCH_URL:-http://opensearch:9200}
+      OPENSEARCH_INDEX: ${OPENSEARCH_INDEX:-transactions-v1}
+    depends_on:
+      account-service:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/seed-complete"]
+      interval: 1s
+      timeout: 1s
+      retries: 5
+      start_period: 30s
+    mem_limit: 64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
   notification-service:
     build:
       context: ./services/notification-service
