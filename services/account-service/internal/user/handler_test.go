@@ -114,6 +114,24 @@ func TestHandler_LoginAndMe(t *testing.T) {
 		}
 	})
 
+	t.Run("login 400 on password longer than 72 bytes", func(t *testing.T) {
+		body := `{"email":"alice@aurix.test","password":"` + strings.Repeat("x", 100) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		var env httpx.ErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal error envelope: %v", err)
+		}
+		if env.Error.Code != httpx.CodeValidationFailed || len(env.Error.Details) != 1 || env.Error.Details[0].Field != "password" {
+			t.Fatalf("unexpected error details: %+v", env)
+		}
+	})
+
 	t.Run("login 401 identical for bad password and unknown email", func(t *testing.T) {
 		reqWrongPass := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"alice@aurix.test","password":"wrong"}`))
 		recWrongPass := httptest.NewRecorder()

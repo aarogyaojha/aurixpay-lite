@@ -16,9 +16,14 @@ func TestParseTransferAmount(t *testing.T) {
 		{name: "one decimal", input: "1250.5", want: 125050},
 		{name: "whole number", input: "100", want: 10000},
 		{name: "minimum positive", input: "0.01", want: 1},
+		{name: "single zero before decimal valid", input: "0.50", want: 50},
 		{name: "leading zero decimal", input: "0.5", want: 50},
 		{name: "maximum allowed", input: "1000000.00", want: 100_000_000},
 		{name: "maximum allowed no decimal", input: "1000000", want: 100_000_000},
+		{name: "double zero integer rejected", input: "00", wantErr: ErrInvalidAmount},
+		{name: "leading zero before non-zero rejected", input: "007.50", wantErr: ErrInvalidAmount},
+		{name: "double zero before decimal rejected", input: "00.50", wantErr: ErrInvalidAmount},
+		{name: "leading zero whole number rejected", input: "01", wantErr: ErrInvalidAmount},
 		{name: "zero rejected", input: "0", wantErr: ErrAmountNotPositive},
 		{name: "zero with decimals rejected", input: "0.00", wantErr: ErrAmountNotPositive},
 		{name: "above max by one paisa", input: "1000000.01", wantErr: ErrAmountTooLarge},
@@ -44,6 +49,9 @@ func TestParseTransferAmount(t *testing.T) {
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("input %q: expected error %v, got %v (value=%d)", tc.input, tc.wantErr, err, got)
+				}
+				if tc.wantErr == ErrInvalidAmount && err.Error() != "amount must be a positive number with at most 2 decimal places" {
+					t.Fatalf("unexpected ErrInvalidAmount message: %q", err.Error())
 				}
 				return
 			}

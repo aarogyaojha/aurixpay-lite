@@ -21,7 +21,7 @@ const (
 
 var (
 	// ErrInvalidAmount indicates an amount string violated syntax or precision rules.
-	ErrInvalidAmount = errors.New("invalid money amount")
+	ErrInvalidAmount = errors.New("amount must be a positive number with at most 2 decimal places")
 
 	// ErrAmountNotPositive indicates a transfer amount was zero.
 	ErrAmountNotPositive = errors.New("amount must be greater than zero")
@@ -96,6 +96,10 @@ func parseStrictDecimal(raw string) (int64, error) {
 	}
 
 	if len(intPart) == 0 || len(intPart) > maxDBIntegerDigits {
+		return 0, ErrInvalidAmount
+	}
+	// Reject leading zeros such as "007.50" or "00.50", allowing only a single "0".
+	if len(intPart) > 1 && intPart[0] == '0' {
 		return 0, ErrInvalidAmount
 	}
 
