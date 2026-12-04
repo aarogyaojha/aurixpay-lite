@@ -1,6 +1,6 @@
 # Architecture and Design Decisions
 
-**TL;DR:** This log records infrastructure, schema, security, concurrency, frontend, and event-pipeline decisions made through Step 5 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
+**TL;DR:** This log records infrastructure, schema, security, concurrency, frontend, event-pipeline, and indexing decisions through Step 6a of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
 
 ## 1. Single Postgres Container with Two Databases
 
@@ -40,8 +40,8 @@
 
 ## 7. Container Memory Limits for an 8 GB Laptop
 
-- **Context:** Running Postgres, Redis, Kafka, Go services, and Vite on an 8 GB RAM host risks OOM kills if containers grow unbounded.
-- **Decision:** Cap `postgres` at `256m`, `redis` at `96m`, Kafka at `768m` with a 512 MiB maximum heap, and each Go service at `64m`.
+- **Context:** Running Postgres, Redis, Kafka, OpenSearch, Go services, and Vite on an 8 GB RAM host risks OOM kills if containers grow unbounded.
+- **Decision:** Cap `postgres` at `256m`, `redis` at `96m`, Kafka at `768m` with a 512 MiB maximum heap, OpenSearch at `1g` with a fixed 512 MiB heap, and each Go service at `64m`.
 - **Consequence:** Predictable memory footprint with bounded Redis cache eviction; heavy bulk queries or large datasets will require tuning or higher limits on larger machines.
 
 ## 8. Go Backend Services and Vue 3 Frontend
@@ -134,10 +134,10 @@
 - **Decision:** Keep all amounts as strings across API types and form state, validate and compare balances via `BigInt` minor units (`frontend/src/utils/money.ts`), and insert thousands separators by string manipulation.
 - **Consequence:** Matches Go `int64` paisa rules with zero rounding drift while leaving final balance validation authoritative on the backend.
 
-## 23. Search UI Deferred Until OpenSearch Backend Exists
+## 23. Search UI Deferred Until Query Endpoint Exists
 
-- **Context:** `GET /api/v1/transactions` currently supports plain SQL `LIMIT/OFFSET` pagination without a `q` search query parameter.
-- **Decision:** Defer the search input on `/history` until the OpenSearch indexing and query backend step is built.
+- **Context:** `GET /api/v1/transactions` supports plain SQL `LIMIT/OFFSET` pagination without a `q` search query parameter. Transactions are indexed, but no query endpoint exists.
+- **Decision:** Defer the search input on `/history` until an OpenSearch query endpoint is built.
 - **Consequence:** Keeps the UI honest to existing backend capabilities and avoids dead or client-filtered search behavior over paginated slices.
 
 ## 24. Polling Outbox Relay Instead of CDC
@@ -205,3 +205,33 @@
 - **Context:** Retrying a permanently invalid database write forever would hold up the consumer partition and prevent later valid records from being processed.
 - **Decision:** Treat PostgreSQL SQLSTATE classes 22 and 23 as permanent, publish the record to `transaction-events.dlq` with an error header, and commit its source offset only after the DLQ publish succeeds. Other database errors remain transient and are retried.
 - **Consequence:** Constraint and data errors do not block later events, while connection, timeout, and serialization errors retain the retry behavior.
+
+## 35. Strict Index of Immutable Transaction Fields
+
+- **Context:** The transaction index needs a stable record for each completed transfer, without requiring reindexing whenever mutable application state changes.
+- **Decision:** Create `transactions-v1` with strict mappings for immutable transaction identity, account, reference, beneficiary snapshot, decimal-string amount, and creation time. Use the transaction ID as the OpenSearch `_id`; do not index status.
+- **Consequence:** Duplicate delivery overwrites one document, unexpected fields fail rather than silently changing the schema, and later staff status changes do not require a reindex.
+
+## 36. Search Indexer in `account-service`
+
+- **Context:** Completed transfer events already flow through Kafka, and OpenSearch availability must not affect transfer acceptance or the account health check.
+- **Decision:** Run the `search-indexer` consumer group inside `account-service`, with auto-commit disabled and polls capped at 100 records with a 500 ms fetch wait. Commit only after all bulk items succeed or permanent item failures reach the DLQ.
+- **Consequence:** A new group starts from the earliest retained event so it catches up if the indexer joined late. Request failures, 429 responses, and 5xx item errors retry without committing; permanent 4xx item errors and malformed events are dead-lettered so a poison record does not block the partition. Consumer redelivery may overwrite the same document ID.
+
+## 37. Plain `net/http` OpenSearch Client
+
+- **Context:** The indexing pipeline needs a small OpenSearch HTTP client without adding a Go module dependency.
+- **Decision:** Use the standard-library `net/http` client with an explicit request timeout for index creation and bulk requests.
+- **Consequence:** Keeps the account-service dependency set unchanged; client behavior and bulk response parsing are covered with local tests.
+
+## 38. Local OpenSearch Security Trade-Off
+
+- **Context:** The development Compose stack uses private container networking and does not contain production credentials or network exposure.
+- **Decision:** Disable the OpenSearch security plugin for local development and bind port 9200 to `127.0.0.1`.
+- **Consequence:** Local curl inspection is simple, but the node is not configured for production and is not exposed to the LAN.
+
+## 39. Seed and Reindex Startup Job
+
+- **Context:** A fresh local stack should contain the demo dataset in both Postgres and OpenSearch without manual startup steps.
+- **Decision:** The Compose `seed` service waits for `account-service` and OpenSearch health, runs `/app/seed`, then `/app/reindex` once per container start. It reports healthy when complete and exits after a short health-check window so `docker compose up --wait` can include the initialized data.
+- **Consequence:** `docker compose up` provides a demo-ready index, and rerunning the reindex command is safe. Mapping changes still require a new index version and a reindex.

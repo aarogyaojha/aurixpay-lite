@@ -1,6 +1,6 @@
 # AurixPay Lite
 
-**TL;DR:** AurixPay Lite is a digital-payments monorepo with `account-service`, a Kafka outbox relay, `notification-service`, PostgreSQL, Redis, and a Vue 3 customer frontend. Step 5 adds local single-node KRaft Kafka and at-least-once transfer event processing; staff workflows and OpenSearch remain Planned.
+**TL;DR:** AurixPay Lite is a digital-payments monorepo with `account-service`, a Kafka outbox relay, `notification-service`, OpenSearch transaction indexing, PostgreSQL, Redis, and a Vue 3 customer frontend. Step 6a adds an idempotent indexer and reindex job; search endpoints and staff workflows remain Planned.
 
 ## Prerequisites
 
@@ -17,18 +17,19 @@
    cp .env.example .env
    ```
 
-2. Build and start PostgreSQL, Redis, Kafka, both Go services, and the one-shot Kafka topic initializer:
+2. Build and start PostgreSQL, Redis, Kafka, OpenSearch, both Go services, topic initialization, and the one-shot seed and reindex job:
 
    ```bash
    docker compose up -d --build --wait
    ```
 
-   Both Go services run embedded migrations on startup. Kafka uses PLAINTEXT only inside the private local Compose network.
+   Both Go services run embedded migrations on startup. Kafka uses PLAINTEXT only inside the private local Compose network. The seed job populates the demo data and index on startup, reports healthy when complete, and exits after a short health-check window so Compose `--wait` can complete.
 
-3. Seed development users and customer accounts (idempotent; safe to run repeatedly):
+3. The `seed` service runs automatically during `docker compose up`. To seed and reindex manually:
 
    ```bash
    docker compose exec account-service /app/seed
+   docker compose exec account-service /app/reindex
    ```
 
 4. Verify service health:
@@ -48,7 +49,7 @@
 
    Open `http://localhost:5173` in your browser.
 
-6. Inspect Kafka events and notification tables:
+6. Inspect Kafka events, notification tables, and the transaction index:
 
    ```bash
    docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
@@ -56,6 +57,10 @@
    docker compose exec postgres psql -U aurixpay -d notification_db \
      -c 'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 10' \
      -c 'SELECT * FROM notifications ORDER BY id DESC LIMIT 10'
+   curl http://127.0.0.1:9200/_cluster/health
+   curl http://127.0.0.1:9200/transactions-v1/_mapping
+   curl http://127.0.0.1:9200/transactions-v1/_count
+   curl 'http://127.0.0.1:9200/transactions-v1/_search?size=1'
    ```
 
 7. Stop services (add `-v` to wipe database and Kafka volumes so Postgres init scripts can re-run):
@@ -70,7 +75,7 @@
 aurixpay-lite/
 ├── .env.example                                  # Placeholder env vars for local Compose and binaries
 ├── .gitignore                                    # Ignores .env, certs, logs, build outputs, IDE & AI files
-├── docker-compose.yml                            # Compose stack (postgres, redis, KRaft Kafka, both Go services)
+├── docker-compose.yml                            # Compose stack (Postgres, Redis, Kafka, OpenSearch, Go services and seed job)
 ├── docker/
 │   └── postgres/
 │       └── init/
@@ -92,6 +97,7 @@ aurixpay-lite/
     │   ├── go.mod                                # Go 1.27 module dependencies
     │   ├── cmd/
     │   │   ├── server/main.go                    # HTTP server wiring, auto-migrations, graceful shutdown
+    │   │   ├── reindex/main.go                   # Keyset-paged OpenSearch rebuild command
     │   │   └── seed/main.go                      # Idempotent development user/account seeder
     │   ├── internal/
     │   │   ├── account/                          # Customer dashboard reads and Redis cache-aside
@@ -99,8 +105,11 @@ aurixpay-lite/
     │   │   ├── beneficiary/                      # Saved recipient CRUD scoped to caller
     │   │   ├── config/                           # Fail-fast env loading and validation
     │   │   ├── httpx/                            # Chi router, JSON error contract, middleware, /healthz
+    │   │   ├── indexer/                          # Kafka consumer group and DLQ handling for search indexing
     │   │   ├── money/                            # Strict minor-unit (paisa) parser and formatter
     │   │   ├── platform/                         # Structured JSON logger, pgxpool, redis, migrate runner
+    │   │   ├── reindex/                           # Keyset-paged transaction index rebuild
+    │   │   ├── search/                            # Bounded OpenSearch HTTP client and strict mapping
     │   │   ├── transaction/                      # Atomic transfers with outbox and paginated history
     │   │   └── user/                             # User repository, login service, /auth/login & /auth/me
     │   └── migrations/
@@ -131,7 +140,7 @@ aurixpay-lite/
 
 The frontend HTTP client applies a 15 second request timeout, combines it with caller cancellation, and reports invalid JSON on successful responses as `INVALID_RESPONSE`.
 
-The account outbox relay enforces a hard publish deadline independently of Kafka client cancellation. A publish that completes after its transaction rolls back can be duplicated on retry, so consumers must be idempotent.
+The account outbox relay enforces a hard publish deadline independently of Kafka client cancellation. A publish that completes after its transaction rolls back can be duplicated on retry, so consumers must be idempotent. `account-service` also indexes immutable transaction fields from Kafka and provides `/app/reindex` as a Postgres-backed recovery path.
 
 ## Local Services
 
@@ -142,6 +151,7 @@ The account outbox relay enforces a hard publish deadline independently of Kafka
 | PostgreSQL | `127.0.0.1:5432` | `account_db` and `notification_db` |
 | Redis | `127.0.0.1:6379` | Dashboard cache |
 | Kafka | No host port | Internal broker at `kafka:9092` |
+| OpenSearch | `127.0.0.1:9200` | Single-node transaction index, security plugin disabled for local development |
 
 ## Status Checklist
 
@@ -152,7 +162,8 @@ The account outbox relay enforces a hard publish deadline independently of Kafka
 - [x] Saved beneficiary management (`GET`, `POST`, `DELETE /api/v1/beneficiaries` + Beneficiaries view)
 - [x] Fund transfers with concurrency-safe balance debit and unique reference (`POST /api/v1/transfers` with `FOR SHARE`/`FOR UPDATE` locks and outbox + Send money view)
 - [ ] Rule-based transfer flagging and staff review/approval workflow (Planned)
-- [ ] Transaction history, filtering, and search via OpenSearch (SQL pagination backend + History view done; OpenSearch search Planned)
+- [x] Immutable transaction indexing in OpenSearch with Kafka retry/DLQ handling and a Postgres reindex command
+- [ ] Transaction search API and UI (SQL pagination backend + History view done; search endpoint Planned)
 - [x] Asynchronous completed-transfer events via transactional outbox, Kafka, and idempotent notification consumer (review notifications Planned)
 
 ### Technical Requirements
@@ -163,7 +174,8 @@ The account outbox relay enforces a hard publish deadline independently of Kafka
 - [x] Redis integration for caching and rate limiting (`dashboard:{userID}` cache with 60s TTL and fallback active; login rate limiting Planned)
 - [x] Kafka event streaming and outbox relay (completed transfer events)
 - [x] `notification-service` audit and notification persistence
-- [ ] OpenSearch indexing and search queries (Planned)
+- [x] OpenSearch transaction indexing, search-indexer consumer group, and reindex command
+- [ ] OpenSearch search queries (Planned)
 - [x] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, KRaft Kafka, both Go services; bounded container memory)
 - [x] Automated unit and integration tests (Go unit/handler + `-tags integration` tests and Vitest frontend unit/component tests)
 

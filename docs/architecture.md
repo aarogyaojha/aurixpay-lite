@@ -1,6 +1,6 @@
 # Architecture Overview
 
-**TL;DR:** `account-service` commits completed transfers and their events together in `account_db`. A polling outbox relay publishes to single-node KRaft Kafka, and `notification-service` stores each supported event in `notification_db` before committing its Kafka offset. Delivery is at least once, with database uniqueness making consumer redelivery idempotent.
+**TL;DR:** `account-service` commits completed transfers and their events together in `account_db`. A polling outbox relay publishes to single-node KRaft Kafka; notification and search consumers persist their results before committing offsets. Delivery is at least once, with database uniqueness and OpenSearch document IDs making redelivery idempotent.
 
 ## Components
 
@@ -11,9 +11,10 @@
 | `account-service` | Auth, customer endpoints, transfers, outbox relay | `127.0.0.1:8080` |
 | Kafka | Single-node KRaft broker and event topics | Internal `kafka:9092`, no host port |
 | `notification-service` | Consumer group, audit and notification writes, health | `127.0.0.1:8081` |
+| OpenSearch | Single-node transaction index, no replicas | `127.0.0.1:9200` |
 | Vue frontend | Customer SPA, run locally with Vite | `localhost:5173` |
 
-Compose runs Kafka 4.4.0 with a 768 MiB memory limit and a named data volume. Kafka's PLAINTEXT listener is private to the Compose network for local development. The initializer creates `transaction-events` with three partitions and `transaction-events.dlq` with one partition. Automatic topic creation is disabled.
+Compose runs Kafka 4.4.0 with a 768 MiB memory limit and a named data volume. Kafka's PLAINTEXT listener is private to the Compose network for local development. The initializer creates `transaction-events` with three partitions and `transaction-events.dlq` with one partition. Automatic topic creation is disabled. OpenSearch 3.10.1 is single-node, has a 1 GiB memory limit with a 512 MiB heap, disables the security plugin for local development, and binds its port to loopback only.
 
 ## Completed Transfer Event Flow
 
@@ -25,10 +26,14 @@ flowchart LR
     OUTBOX --> RELAY["Polling outbox relay"]
     RELAY -->|synchronous, acks=all| TOPIC["Kafka: transaction-events"]
     TOPIC --> CONSUMER["notification-service group"]
+    TOPIC --> INDEXER["search-indexer group"]
     CONSUMER -->|one DB transaction| AUDIT[("notification_db: audit_logs")]
     CONSUMER -->|same DB transaction| NOTIFS[("notification_db: notifications")]
     CONSUMER -->|after DB commit| OFFSET["Kafka offset commit"]
     CONSUMER -->|malformed or unsupported| DLQ["transaction-events.dlq"]
+    INDEXER -->|bulk writes| SEARCH[("OpenSearch: transactions-v1")]
+    ACCT -->|keyset batches of 500| REINDEX["/app/reindex"]
+    REINDEX --> SEARCH
 ```
 
 ### Transfer and relay
@@ -45,10 +50,18 @@ The Kafka message key is `fromAccountId`, preserving ordering for one account wi
 
 The consumer synchronously commits an offset only after the database transaction succeeds. A transient database or Kafka error leaves the offset uncommitted and processing retries with capped backoff. Unknown event types are logged at debug level and committed. Malformed JSON or an unsupported version is published to the DLQ with an error header, then committed so a poison record cannot block the partition. `notification-service` health checks Postgres and a Kafka ping within two seconds; it reports the failed dependency.
 
+### Search indexing
+
+The `search-indexer` group runs inside `account-service`, independently of its HTTP health check. It polls up to 100 records with a 500 ms fetch wait, then bulk-indexes version 1 `transfer.completed` events. Strict mappings admit only the transaction ID, user ID, sender account, reference, beneficiary snapshot, decimal-string amount, and creation time. Mutable status is excluded so a later staff status change does not require reindexing. The transaction ID is the OpenSearch `_id`, so retries overwrite the same document.
+
+Offsets are committed only after every bulk item succeeds or a permanent 4xx item has been published to the DLQ. Request failures, 429 responses, and 5xx item errors retry without committing. Malformed payloads and unsupported versions are dead-lettered; unknown event types are committed for forward compatibility. Account health and transfers do not depend on Kafka or OpenSearch.
+
+The Compose `seed` service runs the development seed and `/app/reindex` once per container start. It reports healthy when complete, then exits after a short health-check window so `docker compose up --wait` can verify initialization. Reindex reads `transactions` joined to `accounts` in ascending ID keyset batches of 500 and uses the same document ID and strict mapping. It can be run again safely to rebuild or catch up the index.
+
 ## Existing Customer Frontend
 
 The Vue 3 frontend runs locally and uses Vite's `/api` proxy to reach `account-service`. Its auth store, role guards, customer views, and string plus `BigInt` money helpers remain independent of the event pipeline. The frontend is not part of Docker Compose.
 
 ## Planned
 
-OpenSearch indexing, staff review endpoints and review events, notification read APIs, DLQ replay tooling, and a notification UI are not implemented.
+Transaction search endpoints, staff review endpoints and review events, notification read APIs, DLQ replay tooling, and a notification UI are not implemented.

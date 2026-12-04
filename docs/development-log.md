@@ -296,3 +296,62 @@ Replaced the context-only publish bound with a relay-owned timer so the database
   ```
 - **Recovery:** `docker compose start kafka` succeeded. After 40 seconds, SQL showed `unpublished = 0`, outbox ids `4`, `3`, and `2` were published, and `audit_logs` had `4` rows (two pre-existing plus the two transfers from this drill). `kafka-consumer-groups.sh --describe --group notification-service` showed lag `0` on its active partition.
 - **Cleanup:** `docker compose down -v` and removal of the temporary `.env` were run after verification.
+
+## Step 6a: OpenSearch Transaction Indexing Pipeline
+
+### Summary
+
+Added a local OpenSearch 3.10.1 single node and a strict immutable transaction index.
+The account service now consumes Kafka events in bounded batches and retries OpenSearch failures without affecting transfer health.
+Added a keyset-paged reindex command and a one-shot Compose seed and reindex job.
+No new Go dependency was added, and the frontend was not changed.
+
+### Details
+
+- **OpenSearch and client:** Pinned `opensearchproject/opensearch:3.10.1`, which was the current stable tag checked for this step. It runs with a 512 MiB heap and 1 GiB memory limit, disables security for local development, and binds port 9200 to loopback. Used a standard-library `net/http` client with a 5-second timeout because the required endpoints and bulk protocol fit in a small client and add no dependency.
+- **Index and consumers:** `transactions-v1` has strict mappings, one shard, zero replicas, and immutable transaction fields only. Amount remains a decimal string in Go and is written as the original JSON string. The transaction ID is the document `_id`; status is excluded. The `search-indexer` group starts at the earliest retained event, polls up to 100 records with a 500 ms fetch wait, commits only after successful bulk indexing or DLQ publication, and retries transient failures.
+- **Indexer live-drill fix:** The first live transfer was published but not indexed because the consumer polled again while `BlockRebalanceOnPoll` still held the rebalance for the previous fetch. The consumer now finishes each bounded poll before allowing the rebalance. After rebuilding, the existing transfer was indexed as `_id=63d6ce5b-4f12-4723-b420-8382c48c427a`; the count changed from 8 to 9 and the group offset reached the log end.
+- **Reindex and startup:** `cmd/reindex` reads transactions joined to accounts in ordered UUID keyset batches of 500 and uses the same index client and `_id`. The Compose `seed` job ran `/app/seed` and `/app/reindex`; its logs reported 8 demo transactions created and `transaction reindex completed`.
+- **Pre-start memory check:**
+  ```text
+  $ free -h
+                 total        used        free      shared  buff/cache   available
+  Mem:           7.4Gi       7.3Gi       171Mi       986Mi       1.4Gi       124Mi
+  Swap:           11Gi       7.9Gi       3.6Gi
+  ```
+- **Go verification:** Ran serialized in a Go 1.27 Alpine container with `GOMAXPROCS=1`, `GOGC=25`, and `GOMEMLIMIT=1GiB` to limit compiler memory:
+  ```text
+  $ go vet -p 1 ./...
+  $ go test -p 1 ./...
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/reindex	[no test files]
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/seed	[no test files]
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/server	[no test files]
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/account	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/auth	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/indexer	0.061s
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/money	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox	(cached)
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform	[no test files]
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/reindex	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/search	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction	(cached)
+  ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user	(cached)
+  ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/migrations	[no test files]
+  $ go vet -p 1 -tags integration ./...
+  ```
+  Both vet commands exited 0 with no output. The first compilation attempt was killed under host memory pressure; the serialized, memory-limited run above passed.
+- **Compose and memory:** `docker compose up -d --build --wait` exited 0. `docker compose ps -a` showed all long-running containers healthy, `kafka-init` exited 0, and `seed` exited 0. `docker stats --no-stream --all` measured about 1,004 MiB total across all containers, including the two exited one-shot jobs; OpenSearch used 829.4 MiB at that sample. OpenSearch also reached 887.7 MiB during startup, below its 1 GiB limit. The earlier attempts that were OOM-killed under higher host memory pressure are recorded in `NOTES.md`.
+- **Mapping and seed verification:**
+  ```text
+  $ curl -fsS http://127.0.0.1:9200/_cluster/health
+  {"cluster_name":"docker-cluster","status":"green","timed_out":false,"number_of_nodes":1,"number_of_data_nodes":1,"discovered_master":true,"discovered_cluster_manager":true,"active_primary_shards":2,"active_shards":2,"relocating_shards":0,"initializing_shards":0,"unassigned_shards":0,"delayed_unassigned_shards":0,"number_of_pending_tasks":0,"number_of_in_flight_fetch":0,"task_max_waiting_in_queue_millis":0,"active_shards_percent_as_number":100.0}
+  $ curl -fsS http://127.0.0.1:9200/transactions-v1/_count
+  {"count":8,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0}}
+  ```
+  The mapping response showed `dynamic: strict`, the required immutable fields, and no `status`; `_search?size=1` returned a seeded document with amount `"3500.00"`.
+- **Transfer and recovery:** Alice's login returned 200 and a transfer returned 201. The outbox query returned `1|t`; after the indexer fix the index count was 9, the document existed under the transaction ID, and `search-indexer` had current offset 1 and lag 0. With OpenSearch stopped, another transfer returned 201 and `/healthz` returned 200. After restarting OpenSearch, capped retry backoff delayed catch-up beyond the first 40-second check; the next retry indexed the transfer, bringing the count to 10 and lag to 0 without restarting `account-service`.
+- **Poison event and replay:** Produced `not-json` to `transaction-events`. The DLQ consumer read exactly two copies, each with `error:decode event JSON: invalid JSON`, one from each consumer group. A later Alice transfer returned 201, bringing the index count to 11 with both consumer groups at lag 0. Stopped `account-service`, reset `search-indexer` to earliest, restarted it, and verified the index remained at 11 documents with lag 0.
+- **Cleanup:** `docker compose down -v` and removal of the temporary `.env` were run after verification.

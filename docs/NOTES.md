@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5c. Only facts true of the implemented repository state are listed.
+**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 6a. Only facts true of the implemented repository state are listed.
 
 ## Assumptions
 
@@ -17,6 +17,12 @@
 - **Outbox poison row:** A permanently malformed outbox payload would keep the oldest batch failing and block later rows. Current account-service producer code emits valid event payloads, and no outbox quarantine exists.
 - **Consumer retries:** Transient notification database and Kafka failures retry indefinitely with backoff. There is no maximum retry count; permanent SQLSTATE class 22 and 23 errors are sent to the DLQ.
 - **Shared development database user:** Both services use the same PostgreSQL user in local Compose, but connect to separate `account_db` and `notification_db` databases.
+- **Local OpenSearch security:** The OpenSearch security plugin is disabled for local development, and port 9200 is bound to `127.0.0.1` only. Do not reuse this configuration for production.
+- **OpenSearch node sizing:** OpenSearch 3.10.1 runs as a single node with a 512 MiB Java heap and a 1 GiB container limit. The strict transaction index has one shard and zero replicas.
+- **OpenSearch memory headroom:** A fresh-stack startup measured 887.7 MiB of container use against the 1 GiB limit; earlier starts were OOM-killed under higher host memory pressure. Avoid concurrent memory-heavy builds on this 8 GB development host.
+- **OpenSearch memory mapping:** `node.store.allow_mmap=false` is not set. No `vm.max_map_count` bootstrap failure was observed.
+- **Search-index lag:** A transfer is normally indexed about one second after creation, depending on relay polling, the 500 ms indexer batch window, and service load.
+- **Search-indexer retry:** Transient Kafka or OpenSearch failures leave offsets uncommitted and retry with capped backoff. There is no maximum retry count.
 
 ## Known Limitations
 
@@ -26,7 +32,9 @@
 - **No refresh tokens:** `account-service` issues short-lived (`JWT_TTL`, default `60m`) access tokens only; session renewal and token revocation are not implemented.
 - **No HTTPS yet:** `account-service` serves plain HTTP on `127.0.0.1:8080` and Vite serves HTTP on `localhost:5173`; TLS termination is Planned.
 - **Frontend not containerized yet:** `frontend/` runs locally via `npm run dev` and is not added to `docker-compose.yml` yet.
-- **No search UI yet:** `/history` provides paginated SQL history (`page`, `pageSize`) only; transaction search (`q` parameter and OpenSearch) is deferred until backend support exists.
+- **No search endpoint or UI yet:** Transactions are indexed in OpenSearch, but `/history` still provides paginated SQL history (`page`, `pageSize`) only; search queries and the UI are not implemented.
+- **Index mapping evolution:** A mapping change requires a new index version and a reindex. There is no alias swap workflow yet.
+- **Single-node OpenSearch:** The local OpenSearch node has no replicas or failover.
 - **No login rate limiting yet:** Redis caches `dashboard:{userID}` and answers `/healthz`, but brute-force rate limiting on `POST /api/v1/auth/login` is not implemented yet.
 - **HS256 shared secret limits:** Tokens are signed symmetrically with `JWT_SECRET`; any future service verifying JWTs locally would have to share the signing secret rather than validating against a public key.
 - **JWT role propagation delay:** `Authenticate` and `RequireRole` read the user's `role` directly from the JWT claims rather than querying Postgres on every request, so a role change applies only after the token expires (default 60 minutes).
@@ -43,4 +51,4 @@
 - Add `Idempotency-Key` handling (stored in Redis or Postgres) for `POST /api/v1/transfers` to make client retries safe.
 - Add Redis-backed rate limiting on `POST /api/v1/auth/login` and token revocation or refresh-token rotation if sessions grow longer.
 - Switch from HS256 to RS256/EdDSA with JWKS if multiple microservices need independent stateless token verification.
-- Add DLQ replay tooling, notification read APIs and UI, OpenSearch transaction indexing/search, and the staff review workflow.
+- Add DLQ replay tooling, notification read APIs and UI, OpenSearch transaction search, and the staff review workflow.
