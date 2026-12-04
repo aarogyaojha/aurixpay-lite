@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -13,6 +14,10 @@ import (
 )
 
 const requestIDHeader = "X-Request-Id"
+
+// Only accept safe correlation characters so untrusted client headers cannot inject
+// newlines, spaces, or oversized values into JSON logs or response headers.
+var validRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // statusWriter wraps http.ResponseWriter so AccessLog can capture the final HTTP status code.
 type statusWriter struct {
@@ -28,8 +33,8 @@ func (sw *statusWriter) WriteHeader(code int) {
 // RequestID assigns a correlation ID to each request context and response header.
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimSpace(r.Header.Get(requestIDHeader))
-		if id == "" || len(id) > 64 {
+		id := r.Header.Get(requestIDHeader)
+		if !validRequestIDPattern.MatchString(id) {
 			id = newRequestID()
 		}
 		w.Header().Set(requestIDHeader, id)

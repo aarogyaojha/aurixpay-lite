@@ -198,6 +198,10 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		if errors.Is(err, io.EOF) {
 			return ValidationError("request body must not be empty")
 		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return ValidationError("request body must not exceed 1 MiB")
+		}
 		return ValidationError("invalid JSON request body")
 	}
 

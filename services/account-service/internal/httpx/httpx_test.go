@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,5 +168,73 @@ func TestHealthHandler(t *testing.T) {
 				t.Fatalf("expected %d, got %d (%s)", tc.wantStatus, rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestRequestIDMiddleware(t *testing.T) {
+	handler := RequestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]string{"requestId": RequestIDFromContext(r.Context())})
+	}))
+
+	tests := []struct {
+		name     string
+		incoming string
+		wantSame bool
+	}{
+		{name: "valid alphanumeric id kept", incoming: "req_123.abc-XYZ", wantSame: true},
+		{name: "empty header generates id", incoming: "", wantSame: false},
+		{name: "spaces rejected and replaced", incoming: "bad id", wantSame: false},
+		{name: "slash rejected and replaced", incoming: "bad/id", wantSame: false},
+		{name: "too long rejected and replaced", incoming: strings.Repeat("a", 65), wantSame: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/test", nil)
+			if tc.incoming != "" {
+				req.Header.Set(requestIDHeader, tc.incoming)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			gotHeader := rec.Header().Get(requestIDHeader)
+			if !validRequestIDPattern.MatchString(gotHeader) {
+				t.Fatalf("generated/returned X-Request-Id %q failed pattern", gotHeader)
+			}
+			if tc.wantSame && gotHeader != tc.incoming {
+				t.Fatalf("expected incoming id %q to be preserved, got %q", tc.incoming, gotHeader)
+			}
+			if !tc.wantSame && tc.incoming != "" && gotHeader == tc.incoming {
+				t.Fatalf("expected invalid incoming id %q to be replaced", tc.incoming)
+			}
+		})
+	}
+}
+
+func TestDecodeJSON_OversizedBody(t *testing.T) {
+	logger := discardLogger()
+	oversized := `{"name":"` + strings.Repeat("a", maxJSONBodyBytes+100) + `"}`
+
+	req := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(oversized))
+	rec := httptest.NewRecorder()
+
+	var dst struct {
+		Name string `json:"name"`
+	}
+	err := DecodeJSON(rec, req, &dst)
+	if err == nil {
+		t.Fatal("expected error for oversized body, got nil")
+	}
+	WriteError(rec, req, logger, err)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal error envelope: %v", err)
+	}
+	if env.Error.Code != CodeValidationFailed || !strings.Contains(env.Error.Message, "1 MiB") {
+		t.Fatalf("unexpected error contract: %+v", env)
 	}
 }
