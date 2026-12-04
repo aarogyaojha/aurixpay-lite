@@ -1,5 +1,8 @@
 import type { ApiErrorEnvelope, ApiFieldError } from './types'
 
+const requestTimeoutMs = 15_000
+const timeoutMessage = 'The request timed out. Please try again.'
+
 /**
  * Typed error thrown by the fetch wrapper for HTTP error responses and network failures.
  */
@@ -69,6 +72,8 @@ export interface RequestOptions {
  */
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, auth = true, signal } = options
+  const timeoutSignal = AbortSignal.timeout(requestTimeoutMs)
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
   const headers: Record<string, string> = {
     Accept: 'application/json',
   }
@@ -90,9 +95,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal,
+      signal: requestSignal,
     })
   } catch {
+    if (timeoutSignal.aborted) {
+      throw new ApiError(0, 'NETWORK_ERROR', timeoutMessage, [], true)
+    }
     throw new ApiError(
       0,
       'NETWORK_ERROR',
@@ -121,6 +129,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
         }
       }
     } catch {
+      if (timeoutSignal.aborted) {
+        throw new ApiError(0, 'NETWORK_ERROR', timeoutMessage, [], true)
+      }
       // Non-JSON error bodies (such as proxy 502) keep the generic fallback message.
     }
 
@@ -135,5 +146,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     return undefined as T
   }
 
-  return (await response.json()) as T
+  try {
+    return (await response.json()) as T
+  } catch {
+    if (timeoutSignal.aborted) {
+      throw new ApiError(0, 'NETWORK_ERROR', timeoutMessage, [], true)
+    }
+    throw new ApiError(response.status, 'INVALID_RESPONSE', 'The server returned an invalid response.')
+  }
 }
