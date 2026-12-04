@@ -17,9 +17,10 @@ func TestLoad(t *testing.T) {
 		{
 			name: "valid with defaults",
 			env: map[string]string{
-				"DATABASE_URL": "postgres://aurixpay:pass@localhost:5432/account_db?sslmode=disable",
-				"REDIS_ADDR":   "localhost:6379",
-				"JWT_SECRET":   validSecret,
+				"DATABASE_URL":  "postgres://aurixpay:pass@localhost:5432/account_db?sslmode=disable",
+				"REDIS_ADDR":    "localhost:6379",
+				"JWT_SECRET":    validSecret,
+				"KAFKA_BROKERS": "localhost:9092",
 			},
 			check: func(t *testing.T, cfg Config) {
 				t.Helper()
@@ -32,24 +33,29 @@ func TestLoad(t *testing.T) {
 				if cfg.LogLevel != "info" {
 					t.Fatalf("expected default LogLevel info, got %q", cfg.LogLevel)
 				}
+				if cfg.KafkaTopic != "transaction-events" || cfg.OutboxPollInterval != 500*time.Millisecond || cfg.OutboxBatchSize != 100 {
+					t.Fatalf("unexpected outbox defaults: topic=%q interval=%v batch=%d", cfg.KafkaTopic, cfg.OutboxPollInterval, cfg.OutboxBatchSize)
+				}
 			},
 		},
 		{
 			name: "reject short JWT secret",
 			env: map[string]string{
-				"DATABASE_URL": "postgres://aurixpay:pass@localhost:5432/account_db",
-				"REDIS_ADDR":   "localhost:6379",
-				"JWT_SECRET":   "too-short",
+				"DATABASE_URL":  "postgres://aurixpay:pass@localhost:5432/account_db",
+				"REDIS_ADDR":    "localhost:6379",
+				"JWT_SECRET":    "too-short",
+				"KAFKA_BROKERS": "localhost:9092",
 			},
 			wantErr: true,
 		},
 		{
 			name: "reject invalid HTTP port",
 			env: map[string]string{
-				"HTTP_PORT":    "99999",
-				"DATABASE_URL": "postgres://aurixpay:pass@localhost:5432/account_db",
-				"REDIS_ADDR":   "localhost:6379",
-				"JWT_SECRET":   validSecret,
+				"HTTP_PORT":     "99999",
+				"DATABASE_URL":  "postgres://aurixpay:pass@localhost:5432/account_db",
+				"REDIS_ADDR":    "localhost:6379",
+				"JWT_SECRET":    validSecret,
+				"KAFKA_BROKERS": "localhost:9092",
 			},
 			wantErr: true,
 		},
@@ -65,7 +71,7 @@ func TestLoad(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"HTTP_PORT", "DATABASE_URL", "REDIS_ADDR", "REDIS_PASSWORD", "JWT_SECRET", "JWT_TTL", "LOG_LEVEL"} {
+			for _, k := range []string{"HTTP_PORT", "DATABASE_URL", "REDIS_ADDR", "REDIS_PASSWORD", "JWT_SECRET", "JWT_TTL", "LOG_LEVEL", "KAFKA_BROKERS", "KAFKA_TOPIC", "OUTBOX_POLL_INTERVAL", "OUTBOX_BATCH_SIZE"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

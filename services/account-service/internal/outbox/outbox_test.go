@@ -1,0 +1,171 @@
+package outbox
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"reflect"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeStore struct {
+	mu       sync.Mutex
+	events   []Event
+	failRead error
+	failMark error
+	calls    int
+}
+
+func (s *fakeStore) WithinTx(ctx context.Context, fn func(Tx) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	pending := append([]Event(nil), s.events...)
+	tx := &fakeTx{events: pending, failRead: s.failRead, failMark: s.failMark}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	s.events = tx.events
+	return nil
+}
+
+type fakeTx struct {
+	events   []Event
+	failRead error
+	failMark error
+}
+
+func (t *fakeTx) Unpublished(_ context.Context, limit int) ([]Event, error) {
+	if t.failRead != nil {
+		return nil, t.failRead
+	}
+	rows := append([]Event(nil), t.events...)
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
+func (t *fakeTx) MarkPublished(_ context.Context, ids []int64, _ time.Time) error {
+	if t.failMark != nil {
+		return t.failMark
+	}
+	for i := range t.events {
+		for _, id := range ids {
+			if t.events[i].ID == id {
+				t.events[i].Payload = []byte("published")
+			}
+		}
+	}
+	return nil
+}
+
+type fakePublisher struct {
+	events   []Event
+	err      error
+	calls    int
+	observed func()
+}
+
+func (p *fakePublisher) Publish(_ context.Context, events []Event) error {
+	p.calls++
+	p.events = append(p.events, events...)
+	if p.observed != nil {
+		p.observed()
+	}
+	return p.err
+}
+
+func newTestRelay(t *testing.T, store *fakeStore, publisher Publisher, interval time.Duration) *Relay {
+	t.Helper()
+	relay, err := NewRelay(store, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)), interval, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return relay
+}
+
+func TestCyclePublishesInIDOrder(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 8}, {ID: 2}, {ID: 5}}}
+	publisher := &fakePublisher{}
+	if err := newTestRelay(t, store, publisher, time.Millisecond).cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := []int64{publisher.events[0].ID, publisher.events[1].ID, publisher.events[2].ID}
+	if want := []int64{2, 5, 8}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("published ids = %v, want %v", got, want)
+	}
+}
+
+func TestCycleMarksPublishedOnlyAfterSuccessfulProduce(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 1}}}
+	publisher := &fakePublisher{err: errors.New("broker unavailable")}
+	publisher.observed = func() {
+		if store.events[0].Payload != nil {
+			t.Error("event was marked before produce returned")
+		}
+	}
+	relay := newTestRelay(t, store, publisher, time.Millisecond)
+	if err := relay.cycle(context.Background()); err == nil {
+		t.Fatal("expected produce error")
+	}
+	if store.events[0].Payload != nil {
+		t.Fatal("failed produce marked the row")
+	}
+
+	publisher.err = nil
+	if err := relay.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if string(store.events[0].Payload) != "published" {
+		t.Fatal("successful produce did not mark the row")
+	}
+}
+
+func TestCycleProduceFailureRetriesLater(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 1}}}
+	publisher := &fakePublisher{err: errors.New("broker unavailable")}
+	relay := newTestRelay(t, store, publisher, time.Millisecond)
+	if err := relay.cycle(context.Background()); err == nil {
+		t.Fatal("expected first produce to fail")
+	}
+	publisher.err = nil
+	if err := relay.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if publisher.calls != 2 || string(store.events[0].Payload) != "published" {
+		t.Fatalf("calls=%d, event=%q", publisher.calls, store.events[0].Payload)
+	}
+}
+
+func TestCycleStoreFailureDoesNotPublishTwice(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 1}}, failMark: errors.New("database update failed")}
+	publisher := &fakePublisher{}
+	if err := newTestRelay(t, store, publisher, time.Millisecond).cycle(context.Background()); err == nil {
+		t.Fatal("expected store error")
+	}
+	if publisher.calls != 1 {
+		t.Fatalf("publish calls = %d, want 1", publisher.calls)
+	}
+	if string(store.events[0].Payload) == "published" {
+		t.Fatal("failed transaction committed published timestamp")
+	}
+}
+
+func TestRelayStopsWhenContextCancelled(t *testing.T) {
+	store := &fakeStore{}
+	relay := newTestRelay(t, store, &fakePublisher{}, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := relay.Start(ctx)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("relay did not stop after cancellation")
+	}
+}

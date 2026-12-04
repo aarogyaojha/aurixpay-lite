@@ -11,21 +11,28 @@ import (
 )
 
 const (
-	defaultHTTPPort = "8080"
-	defaultJWTTTL   = 60 * time.Minute
-	defaultLogLevel = "info"
-	minJWTSecretLen = 32
+	defaultHTTPPort           = "8080"
+	defaultJWTTTL             = 60 * time.Minute
+	defaultLogLevel           = "info"
+	minJWTSecretLen           = 32
+	defaultKafkaTopic         = "transaction-events"
+	defaultOutboxPollInterval = 500 * time.Millisecond
+	defaultOutboxBatchSize    = 100
 )
 
 // Config holds validated settings required by the account-service HTTP server.
 type Config struct {
-	HTTPPort      string
-	DatabaseURL   string
-	RedisAddr     string
-	RedisPassword string
-	JWTSecret     string
-	JWTTTL        time.Duration
-	LogLevel      string
+	HTTPPort           string
+	DatabaseURL        string
+	RedisAddr          string
+	RedisPassword      string
+	JWTSecret          string
+	JWTTTL             time.Duration
+	LogLevel           string
+	KafkaBrokers       string
+	KafkaTopic         string
+	OutboxPollInterval time.Duration
+	OutboxBatchSize    int
 }
 
 // SeedConfig holds validated settings required by the database seed command.
@@ -57,6 +64,36 @@ func Load() (Config, error) {
 	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
 	if redisAddr == "" {
 		errs = append(errs, errors.New("REDIS_ADDR is required"))
+	}
+
+	kafkaBrokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	if kafkaBrokers == "" {
+		errs = append(errs, errors.New("KAFKA_BROKERS is required"))
+	}
+
+	kafkaTopic := strings.TrimSpace(os.Getenv("KAFKA_TOPIC"))
+	if kafkaTopic == "" {
+		kafkaTopic = defaultKafkaTopic
+	}
+
+	outboxPollInterval := defaultOutboxPollInterval
+	if rawInterval := strings.TrimSpace(os.Getenv("OUTBOX_POLL_INTERVAL")); rawInterval != "" {
+		parsed, err := time.ParseDuration(rawInterval)
+		if err != nil || parsed <= 0 {
+			errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be a positive duration (for example 500ms)"))
+		} else {
+			outboxPollInterval = parsed
+		}
+	}
+
+	outboxBatchSize := defaultOutboxBatchSize
+	if rawBatchSize := strings.TrimSpace(os.Getenv("OUTBOX_BATCH_SIZE")); rawBatchSize != "" {
+		parsed, err := strconv.Atoi(rawBatchSize)
+		if err != nil || parsed <= 0 {
+			errs = append(errs, errors.New("OUTBOX_BATCH_SIZE must be a positive integer"))
+		} else {
+			outboxBatchSize = parsed
+		}
 	}
 
 	// Secret length is checked strictly because weak HS256 keys enable offline brute-force attacks.
@@ -91,13 +128,17 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		HTTPPort:      port,
-		DatabaseURL:   dbURL,
-		RedisAddr:     redisAddr,
-		RedisPassword: os.Getenv("REDIS_PASSWORD"),
-		JWTSecret:     jwtSecret,
-		JWTTTL:        jwtTTL,
-		LogLevel:      logLevel,
+		HTTPPort:           port,
+		DatabaseURL:        dbURL,
+		RedisAddr:          redisAddr,
+		RedisPassword:      os.Getenv("REDIS_PASSWORD"),
+		JWTSecret:          jwtSecret,
+		JWTTTL:             jwtTTL,
+		LogLevel:           logLevel,
+		KafkaBrokers:       kafkaBrokers,
+		KafkaTopic:         kafkaTopic,
+		OutboxPollInterval: outboxPollInterval,
+		OutboxBatchSize:    outboxBatchSize,
 	}, nil
 }
 

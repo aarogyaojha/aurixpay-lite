@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,10 +18,12 @@ import (
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
 	"github.com/go-chi/chi/v5"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
@@ -50,6 +53,31 @@ func run() error {
 		return fmt.Errorf("connect postgres: %w", err)
 	}
 	defer pgPool.Close()
+
+	kafkaClient, err := kgo.NewClient(
+		kgo.SeedBrokers(strings.Split(cfg.KafkaBrokers, ",")...),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+	)
+	if err != nil {
+		return fmt.Errorf("create Kafka producer: %w", err)
+	}
+	defer kafkaClient.Close()
+
+	relay, err := outbox.NewRelay(
+		outbox.NewPgxStore(pgPool),
+		outbox.NewKafkaPublisher(kafkaClient, cfg.KafkaTopic),
+		logger,
+		cfg.OutboxPollInterval,
+		cfg.OutboxBatchSize,
+	)
+	if err != nil {
+		return fmt.Errorf("create outbox relay: %w", err)
+	}
+	relayDone := relay.Start(ctx)
+	defer func() {
+		stop()
+		<-relayDone
+	}()
 
 	redisClient, err := platform.NewRedisClient(ctx, cfg.RedisAddr, cfg.RedisPassword)
 	if err != nil {
