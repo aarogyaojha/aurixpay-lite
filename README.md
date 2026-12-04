@@ -129,6 +129,8 @@ aurixpay-lite/
 | `GET /api/v1/transactions` | Customer JWT | Paginated customer transfer history (`page`, `pageSize`) | Active |
 | Staff review & search endpoints | Staff JWT | Flagged transfer queue, approval, and OpenSearch queries | Planned |
 
+The frontend HTTP client applies a 15 second request timeout, combines it with caller cancellation, and reports invalid JSON on successful responses as `INVALID_RESPONSE`.
+
 ## Local Services
 
 | Service | Host port | Health |

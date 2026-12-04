@@ -188,3 +188,67 @@ Added a bounded Apache Kafka 4.4.0 single-node KRaft broker and idempotent topic
   - **Gotcha:** Recreating Kafka while leaving the account producer alive can leave that existing producer with stale topic metadata. The clean-stack verification starts both services after the broker and topic initializer, and a restarted producer recovered the pending outbox batch.
   - Final clean-stack health output: `curl -i http://127.0.0.1:8081/healthz` returned `HTTP/1.1 200 OK` and `{"status":"ok"}`; account `/healthz` returned `200` and `{"status":"ok"}`. `docker compose ps -a` showed all five long-running services `healthy` and `kafka-init` `Exited (0)`. Final group describe showed partition lags `0`, `0`, and `0`.
   - **Cleanup:** `docker compose down -v && rm -f .env` -> removed all six containers, the Compose network, `aurixpay_postgres_data`, `aurixpay_kafka_data`, and the temporary `.env`.
+
+## Step 5b: Kafka Pipeline Review Fixes
+
+### Summary
+
+Bounded each outbox publish to a configurable timeout, preventing broker outages from holding database locks indefinitely. Warmed the dummy bcrypt hash before the account HTTP listener starts. Permanent notification database errors now go to the DLQ, while transient errors remain retryable. The frontend HTTP client now times out after 15 seconds and maps successful non-JSON responses to `INVALID_RESPONSE`.
+
+### Details
+
+- **Outbox publish timeout:** Added `OUTBOX_PUBLISH_TIMEOUT` with a 10-second default. The relay uses a per-publish context deadline, and franz-go's record delivery and produce request timeouts match it. A timeout rolls back the batch and applies existing exponential backoff. A fake blocking publisher test confirms no rows are marked, then confirms a later cycle publishes the same rows in ID order.
+- **Authentication warmup:** `auth.WarmDummyHash()` warms the existing sync-once bcrypt hash before the listener starts. Its test verifies idempotence and cost 12. The password length comment now explains that bcrypt uses the first 72 bytes and longer inputs are rejected with HTTP 400.
+- **Permanent consumer errors:** SQLSTATE classes 22 and 23 from `Store.Save` are published to the DLQ and committed only after DLQ production succeeds. Other errors remain uncommitted for retry. Tests cover permanent errors, transient errors, and failed DLQ production.
+- **Frontend HTTP behavior:** Combines the 15-second timeout signal with a caller-provided signal. Timeout errors retain the `NETWORK_ERROR` code and requested user message. A successful response with invalid JSON throws `ApiError` with code `INVALID_RESPONSE`.
+- **Documentation:** Added the single-relay ordering limitation, malformed outbox row behavior, unbounded transient retry limitation, and the frontend-only role routing clarification to NOTES. Added decisions for publish timeout and permanent database error dead-lettering. README documents the HTTP client behavior.
+- **Go verification output:**
+  - `cd services/account-service && go vet ./... && go test ./... && go vet -tags integration ./...` exited `0`; both vet commands were silent. Test output:
+    ```text
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/seed	[no test files]
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/cmd/server	[no test files]
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/account	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/auth	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/money	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox	(cached)
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform	[no test files]
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction	(cached)
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user	(cached)
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/account-service/migrations	[no test files]
+    ```
+  - `cd services/notification-service && go vet ./... && go test ./...` exited `0`; vet was silent. Test output:
+    ```text
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/cmd/server	[no test files]
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/audit	[no test files]
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/config	[no test files]
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/consumer	(cached)
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/httpx	[no test files]
+    ok  	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/notification	(cached)
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/platform	[no test files]
+    ?   	github.com/aarogyaojha/aurixpay-lite/services/notification-service/migrations	[no test files]
+    ```
+- **Frontend verification output:**
+  - `cd frontend && npm run lint` exited `0`:
+    ```text
+    > frontend@0.0.0 lint
+    > run-s "lint:*"
+    > frontend@0.0.0 lint:oxlint
+    > oxlint . --fix
+    > frontend@0.0.0 lint:eslint
+    > eslint . --fix --cache
+    ```
+  - `cd frontend && npm run type-check` exited `0`:
+    ```text
+    > frontend@0.0.0 type-check
+    > vue-tsc --build
+    ```
+  - `cd frontend && npm run test` exited `0`: `Test Files 6 passed (6)` and `Tests 54 passed (54)`.
+  - `cd frontend && npm run build` exited `0`: `65 modules transformed`; Vite reported `built in 1.03s`.
+- **Compose verification limitation:** `cp .env.example .env && docker compose up -d --build --wait` did not complete because the build container could not resolve the Go module proxy:
+  ```text
+  go: github.com/cespare/xxhash/v2@v2.3.0: Get "https://proxy.golang.org/github.com/cespare/xxhash/v2/@v/v2.3.0.mod": dial tcp: lookup proxy.golang.org on 192.168.65.7:53: read udp 172.17.0.3:48746->192.168.65.7:53: i/o timeout
+  ```
+  Retrying `docker buildx build --network host` also could not fetch Alpine package indexes (`temporary error`), so the Docker-backed transfer, outage, database, and Kafka recovery checks could not be run. `docker compose ps -a` showed no containers. Cleanup ran `docker compose down -v; rm -f .env` successfully.

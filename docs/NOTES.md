@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5. Only facts true of the implemented repository state are listed.
+**TL;DR:** Captures verified assumptions, current limitations, and future improvements as of Step 5b. Only facts true of the implemented repository state are listed.
 
 ## Assumptions
 
@@ -12,12 +12,16 @@
 - **Local Kafka security:** Kafka uses PLAINTEXT inside the private Compose network with no authentication. This is a local-development trade-off, not a production security configuration.
 - **Single broker:** Kafka runs as one KRaft broker with replication factor one, so broker or host failure has no replica failover.
 - **Outbox latency:** The relay polls every 500 ms by default. Published transfer events are normally delivered within a poll cycle plus Kafka and consumer processing time.
+- **Relay ordering scope:** Per-account publish ordering holds with one relay instance. `SKIP LOCKED` lets multiple instances claim different batches, which can interleave that ordering.
+- **Outbox poison row:** A permanently malformed outbox payload would keep the oldest batch failing and block later rows. Current account-service producer code emits valid event payloads, and no outbox quarantine exists.
+- **Consumer retries:** Transient notification database and Kafka failures retry indefinitely with backoff. There is no maximum retry count; permanent SQLSTATE class 22 and 23 errors are sent to the DLQ.
 - **Shared development database user:** Both services use the same PostgreSQL user in local Compose, but connect to separate `account_db` and `notification_db` databases.
 
 ## Known Limitations
 
 - **No idempotency key on transfers:** `POST /api/v1/transfers` does not accept an `Idempotency-Key` header yet; double submission is prevented client-side only (by disabling the submit button and guarding `submitting` state), so network retries could still execute a second transfer.
 - **Token stored in `sessionStorage`:** The JWT is persisted in `sessionStorage` (tab-scoped, cleared on tab close), which remains accessible to JavaScript (XSS risk) unlike `httpOnly` cookies.
+- **Client role is only a UI hint:** The role stored beside the token in `sessionStorage` drives frontend routing only. `account-service` independently enforces authorization from the validated JWT on every protected endpoint.
 - **No refresh tokens:** `account-service` issues short-lived (`JWT_TTL`, default `60m`) access tokens only; session renewal and token revocation are not implemented.
 - **No HTTPS yet:** `account-service` serves plain HTTP on `127.0.0.1:8080` and Vite serves HTTP on `localhost:5173`; TLS termination is Planned.
 - **Frontend not containerized yet:** `frontend/` runs locally via `npm run dev` and is not added to `docker-compose.yml` yet.

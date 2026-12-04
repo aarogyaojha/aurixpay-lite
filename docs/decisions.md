@@ -193,3 +193,15 @@
 - **Context:** Additional domain events and consumer groups may be added without proliferating narrowly scoped topics.
 - **Decision:** Use `transaction-events` for current and future transaction-related event types, with each consumer group independently subscribing.
 - **Consequence:** Consumers must ignore and commit unknown event types for forward compatibility.
+
+## 33. Bound Outbox Publish Time
+
+- **Context:** A synchronous Kafka publish happens while the relay transaction holds locks on unpublished outbox rows. An unbounded broker wait could hold that database transaction open throughout an outage.
+- **Decision:** Wrap each publish in `OUTBOX_PUBLISH_TIMEOUT` (default `10s`) and configure franz-go delivery and produce-request timeouts to the same limit.
+- **Consequence:** Timeout returns the batch to the outbox through rollback, releases row locks, and enters the existing exponential retry backoff without marking rows published.
+
+## 34. Dead-Letter Permanent Consumer Database Errors
+
+- **Context:** Retrying a permanently invalid database write forever would hold up the consumer partition and prevent later valid records from being processed.
+- **Decision:** Treat PostgreSQL SQLSTATE classes 22 and 23 as permanent, publish the record to `transaction-events.dlq` with an error header, and commit its source offset only after the DLQ publish succeeds. Other database errors remain transient and are retried.
+- **Consequence:** Constraint and data errors do not block later events, while connection, timeout, and serialization errors retain the retry behavior.
