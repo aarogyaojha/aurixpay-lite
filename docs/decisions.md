@@ -1,6 +1,6 @@
 # Architecture and Design Decisions
 
-**TL;DR:** This log records key infrastructure, schema, security, and stack decisions made in Step 1 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
+**TL;DR:** This log records key infrastructure, schema, security, concurrency, and stack decisions made across Steps 1 to 3 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
 
 ## 1. Single Postgres Container with Two Databases
 
@@ -11,14 +11,14 @@
 ## 2. Transactional Outbox (`outbox_events`)
 
 - **Context:** Transfers must update balances and emit events to Kafka reliably without distributed two-phase commits.
-- **Decision:** Store domain events in `outbox_events` inside `account_db` within the same PostgreSQL transaction as balance and `transactions` writes, and relay unpublished rows asynchronously.
-- **Consequence:** Guarantees at-least-once event publication and prevents lost notifications if Kafka is briefly unavailable; downstream consumers must handle idempotent event processing.
+- **Decision:** Store domain events in `outbox_events` inside `account_db` within the same PostgreSQL transaction as balance and `transactions` writes, and relay unpublished rows asynchronously (`Planned`; rows are written today, nothing publishes them to Kafka yet).
+- **Consequence:** Guarantees at-least-once event publication once the relay is built and prevents lost notifications if Kafka is briefly unavailable; downstream consumers must handle idempotent event processing.
 
 ## 3. Copy Beneficiary Name and Account Number onto `transactions`
 
-- **Context:** Users can edit or delete saved beneficiaries (`beneficiaries.id` uses `ON DELETE SET NULL` on `transactions.beneficiary_id`).
+- **Context:** Users can delete saved beneficiaries (`beneficiaries.id` uses `ON DELETE SET NULL` on `transactions.beneficiary_id`).
 - **Decision:** Copy `beneficiary_name` and `beneficiary_account_number` directly onto each `transactions` row at creation time.
-- **Consequence:** Historical statements and audit trails remain accurate even after a beneficiary is deleted or modified, at the cost of small storage duplication.
+- **Consequence:** Historical statements and audit trails remain accurate even after a beneficiary is deleted, at the cost of small storage duplication.
 
 ## 4. `NUMERIC(14, 2)` for Money
 
@@ -30,7 +30,7 @@
 
 - **Context:** PostgreSQL stores `TEXT` and `VARCHAR(n)` identically under the hood, except `VARCHAR(n)` adds a length check that requires schema migrations whenever limits grow.
 - **Decision:** Use `TEXT` for variable-length string columns (`email`, `full_name`, `reference`, `note`, etc.), keeping `VARCHAR(3)` only for fixed 3-letter ISO currency codes (`currency`).
-- **Consequence:** Simplifies schema evolution; any input length limits will be enforced cleanly in Go request validation (Planned).
+- **Consequence:** Simplifies schema evolution; any input length limits are enforced cleanly in Go request validation.
 
 ## 6. Ports Bound to `127.0.0.1` Only
 
@@ -83,8 +83,8 @@
 ## 14. Pessimistic Row Lock (`SELECT ... FOR UPDATE`) vs Optimistic Locking
 
 - **Context:** Concurrent transfers from the same customer account must never overdraft `accounts.balance`, even under heavy parallel bursts.
-- **Decision:** Lock the sender's `accounts` row inside the transfer transaction with `SELECT ... FOR UPDATE` before checking balance and debiting.
-- **Consequence:** Concurrent transfers on one account serialize cleanly at the database without caller-side retry loops or optimistic version-conflict failures; cross-account contention is zero because each user locks only their own row.
+- **Decision:** Lock the beneficiary row (`FOR SHARE`) and then the sender's `accounts` row (`SELECT ... FOR UPDATE`) inside the transfer transaction before checking balance and debiting. Under PostgreSQL's default `READ COMMITTED` isolation level, `FOR UPDATE` causes waiting transactions to re-read the committed `balance` once the lock holder commits.
+- **Consequence:** Concurrent transfers on one account serialize cleanly at the database with an up-to-date balance check, avoiding caller-side retry loops or optimistic version-conflict failures; cross-account contention is zero because each user locks only their own row.
 
 ## 15. Minor-Unit Integer Arithmetic (`int64` Paisa) for Money
 
@@ -101,8 +101,8 @@
 ## 17. Post-Commit Redis Cache Invalidation
 
 - **Context:** Deleting `dashboard:{userID}` before the database transaction commits creates a race window where a concurrent `GET /api/v1/dashboard` reads pre-commit data from Postgres and repopulates Redis with a stale balance.
-- **Decision:** Issue `DEL dashboard:{userID}` strictly after `WithinTx` commits, and log a warning without failing the transfer if Redis is unreachable.
-- **Consequence:** Eliminates stale pre-commit cache races; in the rare case Redis `DEL` fails after commit, cached data expires naturally within the 60-second TTL.
+- **Decision:** Issue `DEL dashboard:{userID}` strictly after `WithinTx` commits using a detached 2-second timeout (`context.WithoutCancel`), and log a warning without failing the transfer if Redis is unreachable.
+- **Consequence:** Narrows stale pre-commit cache races without failing transfers on client disconnect; a concurrent reader that queried Postgres before the commit can still write stale data after `DEL`, bounded by the 60-second TTL.
 
 ## 18. Single-Sided Ledger Debit (External Beneficiaries Only)
 

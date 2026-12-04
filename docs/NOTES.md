@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified baseline assumptions, current limitations, and future improvements as of Step 3. Only facts true of the current repository state are listed.
+**TL;DR:** Captures verified baseline assumptions, current limitations, and future improvements as of Step 3b. Only facts true of the current repository state are listed.
 
 ## Assumptions
 
@@ -17,6 +17,9 @@
 - **No HTTPS yet:** `account-service` serves plain HTTP on `127.0.0.1:8080`; TLS termination is Planned.
 - **No login rate limiting yet:** Redis caches `dashboard:{userID}` and answers `/healthz`, but brute-force rate limiting on `POST /api/v1/auth/login` is not implemented yet.
 - **HS256 shared secret limits:** Tokens are signed symmetrically with `JWT_SECRET`; any future service verifying JWTs locally would have to share the signing secret rather than validating against a public key.
+- **JWT role propagation delay:** `Authenticate` and `RequireRole` read the user's `role` directly from the JWT claims rather than querying Postgres on every request, so a role change applies only after the token expires (default 60 minutes).
+- **Cache-aside staleness bounded by TTL:** A concurrent `GET /api/v1/dashboard` that reads Postgres just before a transfer commits can still write pre-commit data to Redis after the post-commit `DEL`; staleness is bounded by the 60-second TTL.
+- **Local Compose security trade-offs:** `redis` passes `--requirepass` in container command arguments (local development only), `DATABASE_URL` uses `sslmode=disable` inside the private Compose network, and `env_file: .env` passes all `.env` variables to `account-service`.
 - **Staff review, search, and async pipeline still Planned:** Rule-based flagging, staff approval endpoints, OpenSearch search (`q` parameter), Kafka outbox relay, `notification-service`, and the Vue 3 frontend are not built yet.
 - **Postgres init scripts run once per volume:** `docker/postgres/init/01-create-notification-db.sql` runs only when the `postgres_data` volume is created empty.
 - **Manual `.env` setup:** `docker compose up -d` fails unless `.env` exists in the repository root (copied from `.env.example`), because `docker-compose.yml` intentionally forbids hardcoded credential fallbacks.

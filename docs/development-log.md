@@ -93,3 +93,30 @@ Implemented the strict minor-unit `money` parser and customer-scoped `account`, 
   - Live `curl` checks confirmed dashboard cache miss/hit + `redis-cli` TTL `60`, beneficiary create `201` / duplicate `409` / foreign delete `404`, transfer `201` + cache `DEL` + updated balance `48749.50`, insufficient funds `422`, invalid amounts `-5`/`10.999`/`abc` `400`, pagination pages 1 & 2 (`total: 9`), staff token `403`, missing token `401`, and `outbox_events` payload `"version": 1`.
   - `docker stats --no-stream`: `account-service` `17.83MiB / 64MiB`, `postgres` `88.69MiB / 256MiB`, `redis` `40.5MiB / 96MiB`.
   - `docker compose down -v && rm -f .env`.
+
+## Step 3b: Review Fixes in `account-service`
+
+### Summary
+
+Hardened transfer locking order (`beneficiaries FOR SHARE` before `accounts FOR UPDATE`), detached post-commit Redis cache invalidation from request cancellation (`context.WithoutCancel` + 2s timeout), added an integration test verifying history survives beneficiary deletion, tightened `X-Request-Id`, `DecodeJSON`, and `money` leading-zero validation, and hardened the `account-service` Compose container.
+
+### Details
+
+- **Post-commit cache context (`internal/transaction/service.go`):**
+  - Switched `s.cache.Delete` to `context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)` so a client disconnecting right after commit cannot abort `DEL`. Added unit test cancelling the request context after commit.
+- **Transfer lock order and race (`internal/transaction/repository.go`, `service.go`):**
+  - Moved beneficiary lookup first inside `WithinTx` with `SELECT ... FOR SHARE`, then `accounts ... FOR UPDATE`, then balance check. Ensures concurrent beneficiary deletion waits on `FOR SHARE` and unknown beneficiaries return `404` even when balance is low.
+- **History after beneficiary deletion (`internal/transaction/transfer_integration_test.go`):**
+  - Added `TestHistoryAfterBeneficiaryDeletion_Integration` verifying `ListByUser` returns `BeneficiaryID == nil` with copied recipient name and account number intact.
+- **HTTP and input hardening (`internal/httpx`, `internal/money`, `internal/user`):**
+  - Restricted incoming `X-Request-Id` to `^[A-Za-z0-9._-]{1,64}$`; verified `cmd/server/main.go` timeouts (`5s`/`10s`/`15s`/`60s`) and `DecodeJSON` `http.MaxBytesReader` (1 MiB) returning explicit `400 VALIDATION_FAILED` errors.
+  - Rejected leading zeros in `money` (`007.50`, `00.50`, `01`) while permitting `0.50`, updated `ErrInvalidAmount` wording, and added an explicit 100-char password login test (`400 VALIDATION_FAILED`).
+- **Compose hardening (`docker-compose.yml`):**
+  - Added `security_opt: no-new-privileges:true`, `cap_drop: [ALL]`, `read_only: true`, and `tmpfs: [/tmp]` to `account-service`.
+- **Docs (`docs/decisions.md`, `docs/NOTES.md`, `docs/development-log.md`):**
+  - Updated decisions TL;DR, #2, #3, #5, #14, and #17, and recorded JWT role delay, Compose network/env/Redis trade-offs, and cache TTL staleness bounds in `NOTES.md`.
+- **Commands run and verification output:**
+  - `go vet ./...`, `go vet -tags integration ./...`, and `go test -count=1 ./...` passed across all packages.
+  - `docker compose up -d --build --wait`, `/app/seed`, and `go test -tags integration -count=1 ./... -v` passed (`TestTransferConcurrency_Integration` 0.19s, `TestHistoryAfterBeneficiaryDeletion_Integration` 0.10s).
+  - Live `curl`: Carol login `200`, unknown beneficiary with low balance `404`, `/healthz` `200`, 100-char password login `400 VALIDATION_FAILED`.
+  - `docker compose down -v && rm -f .env`.
