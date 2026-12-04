@@ -39,6 +39,8 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
+	auth.WarmDummyHash()
+
 	logger := platform.NewLogger(cfg.LogLevel)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

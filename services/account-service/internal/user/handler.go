@@ -13,7 +13,7 @@ import (
 
 const (
 	maxEmailLength    = 254
-	maxPasswordLength = 72 // bcrypt silently truncates inputs beyond 72 bytes.
+	maxPasswordLength = 72 // bcrypt uses only the first 72 bytes; longer inputs are rejected with HTTP 400.
 )
 
 // AuthService defines the user operations invoked by HTTP handlers.

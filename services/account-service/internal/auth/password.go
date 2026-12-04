@@ -32,6 +32,11 @@ func getDummyHash() []byte {
 	return dummyHash
 }
 
+// WarmDummyHash creates the dummy bcrypt hash before authentication traffic arrives.
+func WarmDummyHash() {
+	_ = getDummyHash()
+}
+
 // HashPassword derives a salted bcrypt hash using BcryptCost.
 func HashPassword(password string) (string, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)

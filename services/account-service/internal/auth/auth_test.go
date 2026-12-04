@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
@@ -8,9 +9,29 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const testJWTSecret = "0123456789abcdef0123456789abcdef"
+
+func TestWarmDummyHashIsIdempotentAndUsesConfiguredCost(t *testing.T) {
+	WarmDummyHash()
+	first := append([]byte(nil), getDummyHash()...)
+	WarmDummyHash()
+	WarmDummyHash()
+	second := getDummyHash()
+
+	if !bytes.Equal(first, second) {
+		t.Fatal("dummy hash changed after repeated warmup")
+	}
+	cost, err := bcrypt.Cost(second)
+	if err != nil {
+		t.Fatalf("read dummy hash cost: %v", err)
+	}
+	if cost != BcryptCost {
+		t.Fatalf("dummy hash cost = %d, want %d", cost, BcryptCost)
+	}
+}
 
 func TestPasswordHashAndVerify(t *testing.T) {
 	password := "super-secret-pass"
