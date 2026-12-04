@@ -175,10 +175,14 @@ func (r *pgxTxRepo) GetAccountForUpdate(ctx context.Context, userID string) (*Ac
 }
 
 func (r *pgxTxRepo) GetBeneficiary(ctx context.Context, userID, beneficiaryID string) (*BeneficiarySnapshot, error) {
+	// Acquire a FOR SHARE row lock on the beneficiary first so a concurrent DELETE on
+	// this beneficiary waits until the transfer transaction commits or rolls back,
+	// preventing a foreign-key violation during transaction insert.
 	const query = `
 		SELECT id::text, name, account_number
 		FROM beneficiaries
 		WHERE id = $1::uuid AND user_id = $2::uuid
+		FOR SHARE
 	`
 	var b BeneficiarySnapshot
 	if err := r.tx.QueryRow(ctx, query, beneficiaryID, userID).Scan(&b.ID, &b.Name, &b.AccountNumber); err != nil {

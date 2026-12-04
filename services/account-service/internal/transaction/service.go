@@ -68,6 +68,16 @@ func (s *Service) Transfer(ctx context.Context, userID string, input TransferInp
 
 	var created *Transaction
 	err := s.txRunner.WithinTx(ctx, func(tx TxRepository) error {
+		// Lock order: beneficiaries (FOR SHARE) before accounts (FOR UPDATE).
+		// Looking up the beneficiary first ensures an unknown beneficiary returns 404 even
+		// when the sender's balance is low, and FOR SHARE blocks concurrent beneficiary
+		// deletion until this transaction completes. Delete paths never touch accounts,
+		// so this fixed lock order cannot deadlock.
+		ben, err := tx.GetBeneficiary(ctx, userID, input.BeneficiaryID)
+		if err != nil {
+			return err
+		}
+
 		acct, err := tx.GetAccountForUpdate(ctx, userID)
 		if err != nil {
 			return err
@@ -75,11 +85,6 @@ func (s *Service) Transfer(ctx context.Context, userID string, input TransferInp
 
 		if acct.BalancePaisa < input.AmountPaisa {
 			return ErrInsufficientFunds
-		}
-
-		ben, err := tx.GetBeneficiary(ctx, userID, input.BeneficiaryID)
-		if err != nil {
-			return err
 		}
 
 		if err := tx.DebitAccount(ctx, acct.ID, input.AmountPaisa); err != nil {

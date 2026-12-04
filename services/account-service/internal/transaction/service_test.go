@@ -24,14 +24,16 @@ type recordedOutbox struct {
 }
 
 type fakeTxState struct {
-	accounts       map[string]AccountSnapshot       // userID -> AccountSnapshot
-	beneficiaries  map[string]BeneficiarySnapshot   // beneficiaryID -> snapshot
-	benOwner       map[string]string                // beneficiaryID -> userID
+	accounts       map[string]AccountSnapshot     // userID -> AccountSnapshot
+	beneficiaries  map[string]BeneficiarySnapshot // beneficiaryID -> snapshot
+	benOwner       map[string]string              // beneficiaryID -> userID
 	usedRefs       map[string]bool
 	failNextInsert int
 	transactions   []Transaction
 	outbox         []recordedOutbox
+	lockOrder      []string
 	committed      bool
+	afterCommit    func()
 }
 
 type fakeTxRunner struct {
@@ -64,6 +66,7 @@ func (r *fakeTxRunner) WithinTx(ctx context.Context, fn func(tx TxRepository) er
 	}
 
 	if err := fn(repo); err != nil {
+		r.state.lockOrder = repo.state.lockOrder
 		r.state.committed = false
 		return err
 	}
@@ -73,7 +76,11 @@ func (r *fakeTxRunner) WithinTx(ctx context.Context, fn func(tx TxRepository) er
 	r.state.outbox = repo.state.outbox
 	r.state.usedRefs = repo.state.usedRefs
 	r.state.failNextInsert = repo.state.failNextInsert
+	r.state.lockOrder = repo.state.lockOrder
 	r.state.committed = true
+	if r.state.afterCommit != nil {
+		r.state.afterCommit()
+	}
 	return nil
 }
 
@@ -82,6 +89,7 @@ type fakeTxRepo struct {
 }
 
 func (r *fakeTxRepo) GetAccountForUpdate(_ context.Context, userID string) (*AccountSnapshot, error) {
+	r.state.lockOrder = append(r.state.lockOrder, "account")
 	acct, ok := r.state.accounts[userID]
 	if !ok {
 		return nil, ErrAccountNotFound
@@ -91,6 +99,7 @@ func (r *fakeTxRepo) GetAccountForUpdate(_ context.Context, userID string) (*Acc
 }
 
 func (r *fakeTxRepo) GetBeneficiary(_ context.Context, userID, beneficiaryID string) (*BeneficiarySnapshot, error) {
+	r.state.lockOrder = append(r.state.lockOrder, "beneficiary")
 	if r.state.benOwner[beneficiaryID] != userID {
 		return nil, ErrBeneficiaryNotFound
 	}
@@ -149,12 +158,16 @@ type fakeInvalidator struct {
 	state      *fakeTxState
 	deleteCall int
 	sawCommit  bool
+	delCtxErr  error
+	hadDeadl   bool
 	err        error
 }
 
-func (c *fakeInvalidator) Delete(_ context.Context, _ string) error {
+func (c *fakeInvalidator) Delete(ctx context.Context, _ string) error {
 	c.deleteCall++
 	c.sawCommit = c.state.committed
+	c.delCtxErr = ctx.Err()
+	_, c.hadDeadl = ctx.Deadline()
 	return c.err
 }
 
@@ -254,6 +267,9 @@ func TestService_Transfer(t *testing.T) {
 		if cache.deleteCall != 1 || !cache.sawCommit {
 			t.Fatalf("expected cache.Delete once after commit, calls=%d sawCommit=%v", cache.deleteCall, cache.sawCommit)
 		}
+		if len(state.lockOrder) != 2 || state.lockOrder[0] != "beneficiary" || state.lockOrder[1] != "account" {
+			t.Fatalf("expected lock order [beneficiary account], got %v", state.lockOrder)
+		}
 	})
 
 	t.Run("retries reference unique violation up to 3 times", func(t *testing.T) {
@@ -339,6 +355,46 @@ func TestService_Transfer(t *testing.T) {
 		}
 		if tx == nil || !state.committed {
 			t.Fatalf("expected committed transaction")
+		}
+	})
+
+	t.Run("cache delete still runs with non-cancelled ctx if client disconnects after commit", func(t *testing.T) {
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		state := newTestState()
+		state.afterCommit = cancelReq
+		cache := &fakeInvalidator{state: state}
+		svc := NewService(&fakeTxRunner{state: state}, &fakeHistoryRepo{}, cache, discardLogger())
+
+		_, err := svc.Transfer(reqCtx, "user-1", TransferInput{
+			BeneficiaryID: "11111111-1111-1111-1111-111111111111",
+			AmountPaisa:   10000,
+		})
+		if err != nil {
+			t.Fatalf("expected transfer to succeed, got %v", err)
+		}
+		if cache.deleteCall != 1 || cache.delCtxErr != nil || !cache.hadDeadl {
+			t.Fatalf("expected cache.Delete with active deadline context, calls=%d err=%v deadline=%v", cache.deleteCall, cache.delCtxErr, cache.hadDeadl)
+		}
+	})
+
+	t.Run("unknown beneficiary with low balance returns ErrBeneficiaryNotFound", func(t *testing.T) {
+		state := newTestState()
+		state.accounts["user-1"] = AccountSnapshot{ID: "acct-1", BalancePaisa: 100, Currency: "NPR"}
+		cache := &fakeInvalidator{state: state}
+		svc := NewService(&fakeTxRunner{state: state}, &fakeHistoryRepo{}, cache, discardLogger())
+
+		_, err := svc.Transfer(ctx, "user-1", TransferInput{
+			BeneficiaryID: "99999999-9999-9999-9999-999999999999",
+			AmountPaisa:   500000,
+		})
+		if !errors.Is(err, ErrBeneficiaryNotFound) {
+			t.Fatalf("expected ErrBeneficiaryNotFound even when balance is low, got %v", err)
+		}
+		if len(state.lockOrder) != 1 || state.lockOrder[0] != "beneficiary" {
+			t.Fatalf("expected only beneficiary lookup without locking account, got %v", state.lockOrder)
+		}
+		if cache.deleteCall != 0 {
+			t.Fatalf("expected no cache invalidation")
 		}
 	})
 }
