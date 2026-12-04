@@ -18,8 +18,10 @@ import (
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/beneficiary"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/config"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/indexer"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/search"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
 	"github.com/go-chi/chi/v5"
@@ -56,6 +58,16 @@ func run() error {
 	}
 	defer pgPool.Close()
 
+	searchClient, err := search.NewClient(cfg.OpenSearchURL, cfg.OpenSearchIndex)
+	if err != nil {
+		return fmt.Errorf("create OpenSearch client: %w", err)
+	}
+	indexManagerDone := search.StartIndexManager(ctx, searchClient, logger)
+	defer func() {
+		stop()
+		<-indexManagerDone
+	}()
+
 	kafkaClient, err := kgo.NewClient(
 		kgo.SeedBrokers(strings.Split(cfg.KafkaBrokers, ",")...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -82,6 +94,37 @@ func run() error {
 	defer func() {
 		stop()
 		<-relayDone
+	}()
+
+	indexerClient, err := kgo.NewClient(
+		kgo.SeedBrokers(strings.Split(cfg.KafkaBrokers, ",")...),
+		kgo.ConsumerGroup("search-indexer"),
+		kgo.ConsumeTopics(cfg.KafkaTopic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
+		kgo.FetchMaxWait(500*time.Millisecond),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RecordDeliveryTimeout(10*time.Second),
+		kgo.ProduceRequestTimeout(10*time.Second),
+	)
+	if err != nil {
+		return fmt.Errorf("create search indexer Kafka client: %w", err)
+	}
+	defer indexerClient.Close()
+
+	indexerProcessor := indexer.NewProcessor(
+		searchClient,
+		indexer.NewKafkaDLQPublisher(indexerClient),
+		indexer.NewKafkaCommitter(indexerClient),
+		cfg.KafkaDLQTopic,
+		logger,
+	)
+	indexerConsumer := indexer.NewKafkaConsumer(indexerClient, indexerProcessor, logger)
+	indexerDone := indexerConsumer.Start(ctx)
+	defer func() {
+		stop()
+		<-indexerDone
 	}()
 
 	redisClient, err := platform.NewRedisClient(ctx, cfg.RedisAddr, cfg.RedisPassword)
