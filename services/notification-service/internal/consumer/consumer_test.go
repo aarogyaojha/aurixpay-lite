@@ -10,6 +10,7 @@ import (
 
 	"github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/audit"
 	"github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/notification"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -38,9 +39,13 @@ func (s *fakeStore) Save(_ context.Context, auditRecord audit.Record, notificati
 
 type fakeDLQ struct {
 	records []*kgo.Record
+	err     error
 }
 
 func (d *fakeDLQ) Publish(_ context.Context, record *kgo.Record) error {
+	if d.err != nil {
+		return d.err
+	}
 	d.records = append(d.records, record)
 	return nil
 }
@@ -152,8 +157,45 @@ func TestStoreFailureDoesNotCommitOffset(t *testing.T) {
 	if err := newTestProcessor(store, dlq, committer).Process(context.Background(), validRecord()); err == nil {
 		t.Fatal("expected database error")
 	}
+	if len(committer.records) != 0 || len(dlq.records) != 0 {
+		t.Fatalf("committed=%d DLQ=%d after transient store failure", len(committer.records), len(dlq.records))
+	}
+}
+
+func TestPermanentStoreErrorIsDeadLetteredAndCommitted(t *testing.T) {
+	store := &fakeStore{err: &pgconn.PgError{Code: "23503", Message: "foreign key violation"}}
+	dlq, committer := &fakeDLQ{}, &fakeCommitter{}
+	if err := newTestProcessor(store, dlq, committer).Process(context.Background(), validRecord()); err != nil {
+		t.Fatal(err)
+	}
+	if len(dlq.records) != 1 || len(committer.records) != 1 {
+		t.Fatalf("DLQ=%d committed=%d", len(dlq.records), len(committer.records))
+	}
+	if headerValue(dlq.records[0], "error") == "" {
+		t.Fatal("dead-letter record missing error header")
+	}
+}
+
+func TestTransientStoreErrorIsNotDeadLetteredOrCommitted(t *testing.T) {
+	store := &fakeStore{err: &pgconn.PgError{Code: "40001", Message: "serialization failure"}}
+	dlq, committer := &fakeDLQ{}, &fakeCommitter{}
+	if err := newTestProcessor(store, dlq, committer).Process(context.Background(), validRecord()); err == nil {
+		t.Fatal("expected transient database error")
+	}
+	if len(dlq.records) != 0 || len(committer.records) != 0 {
+		t.Fatalf("DLQ=%d committed=%d", len(dlq.records), len(committer.records))
+	}
+}
+
+func TestFailedPermanentErrorDLQPublishDoesNotCommit(t *testing.T) {
+	store := &fakeStore{err: &pgconn.PgError{Code: "22003", Message: "numeric value out of range"}}
+	dlq := &fakeDLQ{err: errors.New("broker unavailable")}
+	committer := &fakeCommitter{}
+	if err := newTestProcessor(store, dlq, committer).Process(context.Background(), validRecord()); err == nil {
+		t.Fatal("expected DLQ publish error")
+	}
 	if len(committer.records) != 0 {
-		t.Fatalf("committed %d records after store failure", len(committer.records))
+		t.Fatalf("committed %d records after failed DLQ publish", len(committer.records))
 	}
 }
 

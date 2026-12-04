@@ -14,6 +14,7 @@ import (
 
 	"github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/audit"
 	"github.com/aarogyaojha/aurixpay-lite/services/notification-service/internal/notification"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -104,9 +105,20 @@ func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
 		Body:          notification.FormatTransferBody(payload.Amount, payload.Currency, payload.BeneficiaryName, payload.Reference),
 	}
 	if err := h.store.Save(ctx, auditRecord, notificationRecord); err != nil {
+		if isPermanentDatabaseError(err) {
+			return h.deadLetter(ctx, record, fmt.Errorf("permanent database error: %w", err))
+		}
 		return fmt.Errorf("save event %s: %w", sourceEventID, err)
 	}
 	return nil
+}
+
+func isPermanentDatabaseError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+		return false
+	}
+	return strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")
 }
 
 type transferPayload struct {
