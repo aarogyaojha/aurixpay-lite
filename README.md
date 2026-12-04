@@ -1,12 +1,12 @@
 # AurixPay Lite
 
-**TL;DR:** AurixPay Lite is a digital-payments monorepo with Go services, PostgreSQL, Redis, and Planned Vue 3 UI, Kafka, and OpenSearch. Steps 1 through 3 are complete (`account-service` auth, customer dashboard with Redis cache, beneficiaries CRUD, concurrency-safe transfers with transactional outbox, and paginated transaction history); staff review, OpenSearch, Kafka notifications, and frontend are Planned.
+**TL;DR:** AurixPay Lite is a digital-payments monorepo with `account-service` (Go), a Vue 3 customer frontend, PostgreSQL, and Redis; staff workflows, Kafka, and OpenSearch are Planned. Steps 1 through 4 are complete covering infrastructure, authentication, customer backend endpoints, and the responsive Vue 3 customer web app.
 
 ## Prerequisites
 
 - Docker with the Docker Compose plugin (`docker compose`)
 - Go (`1.27+` matching `services/account-service/go.mod`)
-- Node.js LTS (Planned, for `frontend/` in later steps)
+- Node.js (`20.19+` or `22.12+` required by Vite; tested on `v26.14.0` with `npm 11.21.3`)
 - Git
 
 ## Quick Start
@@ -29,13 +29,23 @@
    docker compose exec account-service /app/seed
    ```
 
-4. Verify service health:
+4. Verify backend health:
 
    ```bash
    curl http://127.0.0.1:8080/healthz
    ```
 
-5. Stop services (add `-v` to wipe database volumes so Postgres init scripts can re-run):
+5. Start the Vue 3 frontend dev server (proxies `/api` to `http://127.0.0.1:8080`):
+
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+   Open `http://localhost:5173` in your browser.
+
+6. Stop services (add `-v` to wipe database volumes so Postgres init scripts can re-run):
 
    ```bash
    docker compose down
@@ -53,7 +63,16 @@ aurixpay-lite/
 │       └── init/
 │           └── 01-create-notification-db.sql     # Creates notification_db on first Postgres boot
 ├── docs/                                         # Project documentation
-├── frontend/                                     # Planned: Vue 3 web application
+├── frontend/                                     # Vue 3 + TypeScript + Tailwind v4 customer app
+│   ├── vite.config.ts                            # Vite dev server with /api proxy to 127.0.0.1:8080
+│   └── src/
+│       ├── api/                                  # Fetch wrapper, types, and resource API modules
+│       ├── components/                           # AppShell and shared accessible UI components
+│       ├── composables/                          # Toast notifications composable
+│       ├── router/                               # Auth and role-based route guards
+│       ├── stores/                               # Pinia auth store (sessionStorage persistence)
+│       ├── utils/                                # BigInt money parser/formatter and date helper
+│       └── views/                                # Login, Dashboard, Beneficiaries, Send, History, Staff placeholder
 └── services/
     ├── account-service/
     │   ├── Dockerfile                            # Multi-stage static Go build (non-root alpine runtime)
@@ -97,24 +116,24 @@ aurixpay-lite/
 
 ### Required Features
 
-- [x] Customer and staff authentication (`POST /api/v1/auth/login`, `GET /api/v1/auth/me`, HS256 JWT, `RequireRole` middleware; UI and refresh tokens Planned)
-- [x] Account balance and profile lookup (`GET /api/v1/dashboard` with Redis 60s cache)
-- [x] Saved beneficiary management (`GET`, `POST`, `DELETE /api/v1/beneficiaries`)
-- [x] Fund transfers with concurrency-safe balance debit and unique reference (`POST /api/v1/transfers` with `FOR UPDATE` lock and outbox)
+- [x] Customer and staff authentication (`POST /api/v1/auth/login`, `GET /api/v1/auth/me`, HS256 JWT, `RequireRole` middleware, Vue login + `/staff` placeholder; refresh tokens Planned)
+- [x] Account balance and profile lookup (`GET /api/v1/dashboard` with Redis 60s cache + Dashboard view)
+- [x] Saved beneficiary management (`GET`, `POST`, `DELETE /api/v1/beneficiaries` + Beneficiaries view)
+- [x] Fund transfers with concurrency-safe balance debit and unique reference (`POST /api/v1/transfers` with `FOR SHARE`/`FOR UPDATE` locks and outbox + Send money view)
 - [ ] Rule-based transfer flagging and staff review/approval workflow (Planned)
-- [ ] Transaction history, filtering, and search via OpenSearch (SQL pagination done in `GET /api/v1/transactions`; search via OpenSearch Planned)
+- [ ] Transaction history, filtering, and search via OpenSearch (SQL pagination backend + History view done; OpenSearch search Planned)
 - [ ] Asynchronous transfer and review notifications via transactional outbox and Kafka (`outbox_events` written on transfer; Kafka relay and `notification-service` Planned)
 
 ### Technical Requirements
 
 - [ ] Go backend services (`account-service` customer backend done; flagging/staff endpoints and `notification-service` Planned)
-- [ ] Vue 3 frontend (Planned)
+- [x] Vue 3 frontend (customer views, auth store, router guards, API wrapper, and BigInt money utils done; staff screens and search UI Planned)
 - [ ] PostgreSQL schema and migrations (`000001_init` and embedded startup runner done; `notification_db` schema Planned)
 - [x] Redis integration for caching and rate limiting (`dashboard:{userID}` cache with 60s TTL and fallback active; login rate limiting Planned)
 - [ ] Kafka event streaming and outbox relay (Planned)
 - [ ] OpenSearch indexing and search queries (Planned)
-- [ ] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, and `account-service` running with `mem_limit`; Kafka, OpenSearch, `notification-service`, and `frontend` Planned)
-- [x] Automated unit and integration tests (unit/handler tests across packages plus `-tags integration` concurrency test against Compose Postgres)
+- [ ] Docker Compose lean setup for 8 GB RAM (`postgres`, `redis`, and `account-service` running with `mem_limit`; Kafka, OpenSearch, `notification-service`, and `frontend` container Planned)
+- [x] Automated unit and integration tests (Go unit/handler + `-tags integration` tests and Vitest frontend unit/component tests)
 
 ## Test Credentials
 
@@ -129,7 +148,7 @@ Seeded by `docker compose exec account-service /app/seed` using `SEED_PASSWORD` 
 
 ## Running Tests
 
-Run static analysis and unit/HTTP tests for `account-service`:
+Run static analysis, unit/HTTP tests, and integration tests for `account-service`:
 
 ```bash
 cd services/account-service
@@ -137,12 +156,22 @@ go vet ./...
 go test ./... -v
 ```
 
-Run the transfer concurrency integration test against a running Compose PostgreSQL instance:
+Run the Postgres integration tests against a running Compose PostgreSQL instance:
 
 ```bash
 cd services/account-service
 DATABASE_URL="postgres://aurixpay:changeme_postgres@127.0.0.1:5432/account_db?sslmode=disable" \
-  go test -tags integration -count=1 ./internal/transaction -run TestTransferConcurrency_Integration -v
+  go test -tags integration -count=1 ./... -v
+```
+
+Run frontend linting, type-checking, unit/component tests, and production build:
+
+```bash
+cd frontend
+npm run lint
+npm run type-check
+npm run test
+npm run build
 ```
 
 ## Documentation

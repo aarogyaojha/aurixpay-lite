@@ -1,6 +1,6 @@
 # Notes, Assumptions, and Limitations
 
-**TL;DR:** Captures verified baseline assumptions, current limitations, and future improvements as of Step 3b. Only facts true of the current repository state are listed.
+**TL;DR:** Captures verified baseline assumptions, current limitations, and future improvements as of Step 4. Only facts true of the current repository state are listed.
 
 ## Assumptions
 
@@ -12,9 +12,12 @@
 
 ## Known Limitations
 
-- **No idempotency key on transfers:** `POST /api/v1/transfers` does not accept an `Idempotency-Key` header yet; retrying a timed-out request could execute a second transfer.
+- **No idempotency key on transfers:** `POST /api/v1/transfers` does not accept an `Idempotency-Key` header yet; double submission is prevented client-side only (by disabling the submit button and guarding `submitting` state), so network retries could still execute a second transfer.
+- **Token stored in `sessionStorage`:** The JWT is persisted in `sessionStorage` (tab-scoped, cleared on tab close), which remains accessible to JavaScript (XSS risk) unlike `httpOnly` cookies.
 - **No refresh tokens:** `account-service` issues short-lived (`JWT_TTL`, default `60m`) access tokens only; session renewal and token revocation are not implemented.
-- **No HTTPS yet:** `account-service` serves plain HTTP on `127.0.0.1:8080`; TLS termination is Planned.
+- **No HTTPS yet:** `account-service` serves plain HTTP on `127.0.0.1:8080` and Vite serves HTTP on `localhost:5173`; TLS termination is Planned.
+- **Frontend not containerized yet:** `frontend/` runs locally via `npm run dev` and is not added to `docker-compose.yml` yet.
+- **No search UI yet:** `/history` provides paginated SQL history (`page`, `pageSize`) only; transaction search (`q` parameter and OpenSearch) is deferred until backend support exists.
 - **No login rate limiting yet:** Redis caches `dashboard:{userID}` and answers `/healthz`, but brute-force rate limiting on `POST /api/v1/auth/login` is not implemented yet.
 - **HS256 shared secret limits:** Tokens are signed symmetrically with `JWT_SECRET`; any future service verifying JWTs locally would have to share the signing secret rather than validating against a public key.
 - **JWT role propagation delay:** `Authenticate` and `RequireRole` read the user's `role` directly from the JWT claims rather than querying Postgres on every request, so a role change applies only after the token expires (default 60 minutes).

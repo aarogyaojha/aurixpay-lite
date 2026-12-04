@@ -1,6 +1,6 @@
 # Architecture and Design Decisions
 
-**TL;DR:** This log records key infrastructure, schema, security, concurrency, and stack decisions made across Steps 1 to 3 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
+**TL;DR:** This log records key infrastructure, schema, security, concurrency, frontend, and stack decisions made across Steps 1 to 4 of AurixPay Lite. Each entry captures the context, chosen decision, and resulting trade-offs.
 
 ## 1. Single Postgres Container with Two Databases
 
@@ -109,3 +109,33 @@
 - **Context:** AurixPay Lite models saved beneficiaries as external bank accounts (`name`, `account_number`, `bank_name`) rather than internal `accounts` rows.
 - **Decision:** Debit only the sender's `accounts` row during `POST /api/v1/transfers`, without writing an offsetting internal credit leg.
 - **Consequence:** Simplifies the prototype transfer transaction while preserving complete recipient snapshots on `transactions`; supporting internal wallet-to-wallet transfers later would require linking internal recipient accounts and locking both rows in deterministic ID order.
+
+## 19. Native Fetch Wrapper over Axios
+
+- **Context:** The Vue 3 client needs consistent Bearer header injection, backend `ApiError` parsing, 401 logout handling, and network failure mapping without bloating the bundle.
+- **Decision:** Build a small typed wrapper around the browser's native `fetch` API (`frontend/src/api/http.ts`) instead of adding `axios`.
+- **Consequence:** Zero extra runtime dependencies and easy `vi.stubGlobal('fetch', ...)` testing; request cancellation or retries remain explicit when needed.
+
+## 20. `sessionStorage` Auth Token Persistence vs `httpOnly` Cookies
+
+- **Context:** The JWT returned by `POST /api/v1/auth/login` must survive page reloads in the SPA without leaking across browser sessions or other tabs.
+- **Decision:** Persist `{ token, user }` in `sessionStorage` inside the Pinia `auth` store, rather than `localStorage`.
+- **Consequence:** Sessions clear automatically when the browser tab closes, but any JavaScript running on the origin (XSS) can still read `sessionStorage`; production deployments should move token transport to `httpOnly`, `Secure`, `SameSite` cookies.
+
+## 21. Vite Same-Origin `/api` Proxy Without CORS
+
+- **Context:** Running Vite on `:5173` and `account-service` on `:8080` across different origins during local development would otherwise require permissive CORS headers.
+- **Decision:** Configure `vite.config.ts` `server.proxy` to forward `/api` to `http://127.0.0.1:8080`.
+- **Consequence:** Keeps frontend API calls relative and same-origin without touching backend CORS middleware; production deployment will similarly serve static assets and `/api` behind one reverse proxy.
+
+## 22. Money Kept as Strings and Compared via `BigInt` Minor Units
+
+- **Context:** JavaScript `number` (`parseFloat`) uses IEEE-754 binary floating point and loses precision on decimal currencies.
+- **Decision:** Keep all amounts as strings across API types and form state, validate and compare balances via `BigInt` minor units (`frontend/src/utils/money.ts`), and insert thousands separators by string manipulation.
+- **Consequence:** Matches Go `int64` paisa rules with zero rounding drift while leaving final balance validation authoritative on the backend.
+
+## 23. Search UI Deferred Until OpenSearch Backend Exists
+
+- **Context:** `GET /api/v1/transactions` currently supports plain SQL `LIMIT/OFFSET` pagination without a `q` search query parameter.
+- **Decision:** Defer the search input on `/history` until the OpenSearch indexing and query backend step is built.
+- **Consequence:** Keeps the UI honest to existing backend capabilities and avoids dead or client-filtered search behavior over paginated slices.

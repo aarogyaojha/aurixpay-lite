@@ -120,3 +120,29 @@ Hardened transfer locking order (`beneficiaries FOR SHARE` before `accounts FOR 
   - `docker compose up -d --build --wait`, `/app/seed`, and `go test -tags integration -count=1 ./... -v` passed (`TestTransferConcurrency_Integration` 0.19s, `TestHistoryAfterBeneficiaryDeletion_Integration` 0.10s).
   - Live `curl`: Carol login `200`, unknown beneficiary with low balance `404`, `/healthz` `200`, 100-char password login `400 VALIDATION_FAILED`.
   - `docker compose down -v && rm -f .env`.
+
+## Step 4: Vue 3 Frontend for Customer Features
+
+### Summary
+
+Scaffolded the Vue 3 + TypeScript strict + Vite + Pinia + Vue Router + Tailwind CSS v4 frontend in `frontend/` with a same-origin `/api` proxy to `http://127.0.0.1:8080`. Implemented the native `fetch` wrapper, `sessionStorage`-persisted auth store, role-guarded routes, `BigInt` minor-unit money utilities, accessible shared components, and all customer views (`/login`, `/dashboard`, `/beneficiaries`, `/send`, `/history`, and `/staff` placeholder) with Vitest unit and component tests.
+
+### Details
+
+- **Tooling and proxy (`frontend/`):**
+  - Scaffolded with `create-vue` (`--ts --router --pinia --vitest --eslint --prettier`), added `@tailwindcss/vite`, configured `strict: true` in `tsconfig.app.json`, and proxied `/api` in `vite.config.ts` to `http://127.0.0.1:8080`.
+- **API client, auth store, and router (`src/api/`, `src/stores/auth.ts`, `src/router/index.ts`):**
+  - `request()` attaches Bearer tokens, parses `{"error":{"code","message","details"}}` into `ApiError`, triggers `onUnauthorized` on authenticated `401` responses (clearing session and redirecting to `/login` with a session-expired notice), and maps network errors to `NETWORK_ERROR`.
+  - Auth store persists `{ token, user }` in `sessionStorage` only; router guards enforce authentication, `guestOnly` on `/login`, and `meta.role` (redirecting `staff` users to `/staff` placeholder).
+- **Money utils and views (`src/utils/money.ts`, `src/components/`, `src/views/`):**
+  - `toMinorUnits`, `validateAmount`, `formatMoney`, and `exceedsBalance` operate purely on strings and `BigInt` without `Number` or `parseFloat`.
+  - Built accessible, mobile-friendly (360px+) shared components (`AppShell`, `BaseButton`, `BaseInput`, `StatusBadge`, `LoadingSkeleton`, `InlineAlert`, `ConfirmDialog`, `ToastContainer`) and customer views (`/login`, `/dashboard`, `/beneficiaries`, `/send`, `/history` synced with URL query params).
+- **Gotchas:**
+  - `SendMoneyView` originally checked `v-if="balanceHint && !fieldErrors.amount"`, so an earlier submit validation error masked the live balance hint until field errors were cleared via `watch` on input edits.
+  - `npm run dev` had to run outside the sandbox so Vite's `/api` proxy could connect to `127.0.0.1:8080`.
+  - Chrome remote debugging (`DevToolsActivePort`) was unavailable on the host, so the browser subagent could not capture automated screenshots; live proxy and UI verification were covered via Vitest component tests and `curl` through `http://localhost:5173/api/v1/auth/login`.
+- **Commands run and verification output:**
+  - `node --version` (`v26.14.0`), `npm --version` (`11.21.3`).
+  - `npm run lint` (`oxlint` 0 warnings/errors + `eslint`), `npm run type-check` (`vue-tsc --build`), `npm run test` (6 test files, 52/52 tests passed), `npm run build` (built in 686ms, main `index-*.js` 105.77 kB / gzip 41.20 kB).
+  - `cp .env.example .env && docker compose up -d --build --wait`, `/app/seed`, and `npm run dev` in background: `curl -X POST http://localhost:5173/api/v1/auth/login` returned `200` with Alice's JWT.
+  - Stopped dev server, ran `docker compose down -v`, and removed `.env`.
