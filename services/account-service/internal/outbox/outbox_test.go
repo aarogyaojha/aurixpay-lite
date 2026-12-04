@@ -79,6 +79,29 @@ func (contextBlockingPublisher) Publish(ctx context.Context, _ []Event) error {
 	return ctx.Err()
 }
 
+type contextIgnoringPublisher struct {
+	release   <-chan struct{}
+	started   chan struct{}
+	startOnce sync.Once
+	mu        sync.Mutex
+	calls     int
+	published [][]int64
+}
+
+func (p *contextIgnoringPublisher) Publish(_ context.Context, events []Event) error {
+	ids := make([]int64, len(events))
+	for i, event := range events {
+		ids[i] = event.ID
+	}
+	p.mu.Lock()
+	p.calls++
+	p.published = append(p.published, ids)
+	p.mu.Unlock()
+	p.startOnce.Do(func() { close(p.started) })
+	<-p.release
+	return nil
+}
+
 func (p *fakePublisher) Publish(_ context.Context, events []Event) error {
 	p.calls++
 	p.events = append(p.events, events...)
@@ -153,20 +176,23 @@ func TestCycleProduceFailureRetriesLater(t *testing.T) {
 func TestPublishTimeoutRollsBackAndLaterCyclePublishesSameRows(t *testing.T) {
 	store := &fakeStore{events: []Event{{ID: 8}, {ID: 2}, {ID: 5}}}
 	relay := newTestRelay(t, store, contextBlockingPublisher{}, time.Millisecond, 30*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
 
 	started := time.Now()
-	err := relay.cycle(context.Background())
+	err := relay.cycle(ctx)
 	if err == nil {
-		t.Fatal("expected publish timeout")
+		t.Fatal("expected publisher context cancellation")
 	}
 	if elapsed := time.Since(started); elapsed >= time.Second {
-		t.Fatalf("timed out cycle took %v, want under 1s", elapsed)
+		t.Fatalf("cancelled cycle took %v, want under 1s", elapsed)
 	}
 	for _, event := range store.events {
 		if string(event.Payload) == "published" {
-			t.Fatalf("timed-out cycle marked event %d published", event.ID)
+			t.Fatalf("cancelled cycle marked event %d published", event.ID)
 		}
 	}
+	waitForPendingPublishToClear(t, relay)
 
 	publisher := &fakePublisher{}
 	relay.publisher = publisher
@@ -180,6 +206,86 @@ func TestPublishTimeoutRollsBackAndLaterCyclePublishesSameRows(t *testing.T) {
 	for _, event := range store.events {
 		if string(event.Payload) != "published" {
 			t.Fatalf("retry did not mark event %d published", event.ID)
+		}
+	}
+}
+
+func TestPublishHardTimeoutDoesNotStackAndRetriesSameBatch(t *testing.T) {
+	store := &fakeStore{events: []Event{{ID: 8}, {ID: 2}, {ID: 5}}}
+	release := make(chan struct{})
+	publisher := &contextIgnoringPublisher{release: release, started: make(chan struct{})}
+	const publishTimeout = 50 * time.Millisecond
+	relay := newTestRelay(t, store, publisher, time.Millisecond, publishTimeout)
+
+	started := time.Now()
+	err := relay.cycle(context.Background())
+	elapsed := time.Since(started)
+	if !errors.Is(err, ErrPublishTimeout) {
+		t.Fatalf("cycle error = %v, want ErrPublishTimeout", err)
+	}
+	if elapsed < publishTimeout/2 || elapsed >= time.Second {
+		t.Fatalf("timed-out cycle took %v, want about %v and under 1s", elapsed, publishTimeout)
+	}
+	select {
+	case <-publisher.started:
+	default:
+		t.Fatal("publisher was not called before timeout")
+	}
+	for _, event := range store.events {
+		if string(event.Payload) == "published" {
+			t.Fatalf("timed-out cycle marked event %d published", event.ID)
+		}
+	}
+
+	if err := relay.cycle(context.Background()); err == nil || err.Error() != "previous publish still pending" {
+		t.Fatalf("second cycle error = %v, want previous publish still pending", err)
+	}
+	publisher.mu.Lock()
+	calls := publisher.calls
+	publisher.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("publisher calls while first publish blocked = %d, want 1", calls)
+	}
+	if store.calls != 1 {
+		t.Fatalf("store transactions before releasing publisher = %d, want 1", store.calls)
+	}
+
+	close(release)
+	waitForPendingPublishToClear(t, relay)
+	if err := relay.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []int64{2, 5, 8}
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	if publisher.calls != 2 {
+		t.Fatalf("publisher calls after retry = %d, want 2", publisher.calls)
+	}
+	if !reflect.DeepEqual(publisher.published, [][]int64{want, want}) {
+		t.Fatalf("published batches = %v, want %v", publisher.published, [][]int64{want, want})
+	}
+	for _, event := range store.events {
+		if string(event.Payload) != "published" {
+			t.Fatalf("retry did not mark event %d published", event.ID)
+		}
+	}
+}
+
+func waitForPendingPublishToClear(t *testing.T, relay *Relay) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	for {
+		relay.pendingMu.Lock()
+		pending := relay.pending
+		relay.pendingMu.Unlock()
+		if pending == nil {
+			return
+		}
+		select {
+		case <-pending:
+		case <-deadline:
+			t.Fatal("pending publish did not finish")
 		}
 	}
 }

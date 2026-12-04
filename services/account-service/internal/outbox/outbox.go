@@ -14,6 +14,9 @@ import (
 
 const maxBackoff = 30 * time.Second
 
+// ErrPublishTimeout indicates that the broker publish exceeded the relay deadline.
+var ErrPublishTimeout = errors.New("outbox publish timed out")
+
 // Event is one durable event selected from the account-service outbox.
 type Event struct {
 	// ID is the monotonically assigned outbox row identifier.
@@ -54,6 +57,8 @@ type Relay struct {
 	publishTimeout time.Duration
 	startOnce      sync.Once
 	done           chan struct{}
+	pendingMu      sync.Mutex
+	pending        chan struct{}
 }
 
 // NewRelay constructs a relay using the configured polling interval and batch size.
@@ -126,6 +131,9 @@ func (r *Relay) run(ctx context.Context) {
 }
 
 func (r *Relay) cycle(ctx context.Context) error {
+	if r.hasPendingPublish() {
+		return errors.New("previous publish still pending")
+	}
 	return r.store.WithinTx(ctx, func(tx Tx) error {
 		events, err := tx.Unpublished(ctx, r.batchSize)
 		if err != nil {
@@ -134,14 +142,7 @@ func (r *Relay) cycle(ctx context.Context) error {
 		if len(events) == 0 {
 			return nil
 		}
-		// At-least-once delivery is intentional: published_at is updated only after Kafka
-		// acknowledges the batch, so failed publishes remain available for retry. A crash
-		// after produce but before commit republishes this batch, so consumers must be idempotent.
-		// Bound broker waits so a prolonged outage cannot pin this transaction and its
-		// row locks; the rollback leaves the batch available for the existing backoff retry.
-		publishCtx, cancel := context.WithTimeout(ctx, r.publishTimeout)
-		err = r.publisher.Publish(publishCtx, events)
-		cancel()
+		err = r.publish(ctx, events)
 		if err != nil {
 			return fmt.Errorf("publish events: %w", err)
 		}
@@ -154,6 +155,51 @@ func (r *Relay) cycle(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func (r *Relay) hasPendingPublish() bool {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return r.pending != nil
+}
+
+func (r *Relay) publish(ctx context.Context, events []Event) error {
+	result := make(chan error, 1)
+	pending := make(chan struct{})
+
+	r.pendingMu.Lock()
+	if r.pending != nil {
+		r.pendingMu.Unlock()
+		return errors.New("previous publish still pending")
+	}
+	r.pending = pending
+	r.pendingMu.Unlock()
+
+	timer := time.NewTimer(r.publishTimeout)
+	defer timer.Stop()
+	go func() {
+		err := r.publisher.Publish(ctx, events)
+		r.pendingMu.Lock()
+		if r.pending == pending {
+			r.pending = nil
+		}
+		close(pending)
+		r.pendingMu.Unlock()
+		result <- err
+	}()
+
+	// Enforce the deadline outside Publisher.Publish because the Kafka client may
+	// not return when its context expires; the transaction must still stay bounded.
+	select {
+	case err := <-result:
+		return err
+	case <-timer.C:
+		// A publish may finish after rollback and already have reached Kafka. The
+		// next cycle republishes that one batch, so consumers must be idempotent.
+		return fmt.Errorf("%w after %s", ErrPublishTimeout, r.publishTimeout)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // MessageKey extracts fromAccountId from the JSON payload for per-account ordering.
