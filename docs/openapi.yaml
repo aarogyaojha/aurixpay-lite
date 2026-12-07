@@ -1,0 +1,642 @@
+openapi: 3.0.3
+info:
+  title: AurixPay Lite API
+  version: 1.0.0
+  description: |
+    REST API of account-service for AurixPay Lite.
+
+    - Authentication uses a Bearer JWT (HS256) returned by `POST /api/v1/auth/login`.
+    - Customer endpoints require the `customer` role. Staff endpoints require the `staff` role.
+    - Amounts are decimal strings with exactly two decimals (for example `"1250.50"`). They are never floats.
+    - Every error uses one JSON shape, see `ErrorResponse`.
+    - Reach the API through the HTTPS proxy (`https://localhost:8443/api/v1/...`) or directly on `http://127.0.0.1:8080`.
+servers:
+  - url: https://localhost:8443
+    description: HTTPS proxy (self-signed certificate)
+  - url: http://127.0.0.1:8080
+    description: Direct access to account-service (development)
+tags:
+  - name: Health
+  - name: Auth
+  - name: Customer
+  - name: Staff
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness and dependency check
+      description: Returns 200 only if PostgreSQL and Redis both answer within 2 seconds. Independent of Kafka and OpenSearch.
+      security: []
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+        '503':
+          description: A dependency failed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: unavailable
+                  dependencies:
+                    type: object
+                    additionalProperties:
+                      type: string
+                    example:
+                      postgres: ok
+                      redis: failed
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in and receive an access token
+      description: Wrong email and wrong password return the same 401 body, so account existence is not revealed.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: INVALID_CREDENTIALS
+                  message: invalid email or password
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      responses:
+        '200':
+          description: The authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/dashboard:
+    get:
+      tags: [Customer]
+      summary: Account balance and last 5 transactions
+      description: Cached in Redis for 60 seconds per user. The cache entry is deleted after a successful transfer or a staff status change.
+      responses:
+        '200':
+          description: Dashboard data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Dashboard'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/beneficiaries:
+    get:
+      tags: [Customer]
+      summary: List the caller's beneficiaries
+      responses:
+        '200':
+          description: Beneficiaries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Beneficiary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Customer]
+      summary: Add a beneficiary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BeneficiaryRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Beneficiary'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: A beneficiary with this account number already exists for the caller
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/beneficiaries/{id}:
+    delete:
+      tags: [Customer]
+      summary: Delete a beneficiary
+      description: Past transactions keep their copied recipient name and account number. A beneficiary owned by someone else returns 404, the same as a missing one, so ids cannot be probed.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/transfers:
+    post:
+      tags: [Customer]
+      summary: Send money to a beneficiary
+      description: |
+        Runs in one database transaction: row lock on the sender account, balance check, debit,
+        transaction row and an outbox event. The outbox event is published to Kafka afterwards.
+        There is no idempotency key, so retrying after a lost response can send twice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: Transfer completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The balance is too low
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: INSUFFICIENT_FUNDS
+                  message: insufficient funds
+  /api/v1/transactions:
+    get:
+      tags: [Customer]
+      summary: Transaction history with pagination and search
+      description: |
+        Without `q` the history is read from PostgreSQL. With `q`, OpenSearch returns the matching ids,
+        which are then loaded from PostgreSQL filtered to the caller. If OpenSearch fails or times out,
+        a PostgreSQL search with the same semantics is used. The `X-Search-Backend` response header
+        reports which backend answered (`opensearch` or `postgres`).
+        `q` matches beneficiary name (prefix), reference (exact or prefix) and amount (exact, when `q` is a valid amount).
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+        - name: q
+          in: query
+          description: Search text, trimmed, at most 100 characters. The search window is limited to 10,000 results.
+          schema:
+            type: string
+            maxLength: 100
+      responses:
+        '200':
+          description: One page of transactions
+          headers:
+            X-Search-Backend:
+              description: Present only when `q` is set.
+              schema:
+                type: string
+                enum: [opensearch, postgres]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionPage'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/staff/transactions:
+    get:
+      tags: [Staff]
+      summary: List all transactions with filters
+      description: Staff role only. All filters are optional and combine with AND.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/TransactionStatus'
+        - name: from
+          in: query
+          description: First day, inclusive (YYYY-MM-DD, UTC).
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          description: Last day, inclusive (YYYY-MM-DD, UTC). Must not be before `from`.
+          schema:
+            type: string
+            format: date
+        - name: minAmount
+          in: query
+          description: Decimal string with at most 2 decimals.
+          schema:
+            type: string
+            example: '100.00'
+        - name: maxAmount
+          in: query
+          description: Decimal string with at most 2 decimals. Must not be below `minAmount`.
+          schema:
+            type: string
+            example: '5000.00'
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: One page of transactions with customer details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffTransactionPage'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/staff/transactions/{id}/status:
+    patch:
+      tags: [Staff]
+      summary: Flag or approve a transaction
+      description: |
+        Locks the row, records `reviewed_by` and `reviewed_at`, and after commit deletes the owner's
+        dashboard cache entry. Setting the status a transaction already has returns 409.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [flagged, approved]
+      responses:
+        '200':
+          description: Updated transaction
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffTransaction'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The transaction already has this status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    ValidationFailed:
+      description: Invalid input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: VALIDATION_FAILED
+              message: invalid transfer request
+              details:
+                - field: amount
+                  message: amount must be a positive number with at most 2 decimal places
+    Unauthorized:
+      description: Missing, invalid or expired token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: authentication required
+    Forbidden:
+      description: The token's role is not allowed to use this endpoint
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: FORBIDDEN
+              message: insufficient permissions
+    NotFound:
+      description: Resource not found, or not owned by the caller
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: NOT_FOUND
+              message: beneficiary not found
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable machine code, for example VALIDATION_FAILED, INVALID_CREDENTIALS, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, CONFLICT, INSUFFICIENT_FUNDS or INTERNAL_ERROR.
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: alice@aurix.test
+        password:
+          type: string
+          maxLength: 72
+          description: At most 72 bytes (a bcrypt limit).
+    LoginResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+        tokenType:
+          type: string
+          example: Bearer
+        expiresIn:
+          type: integer
+          description: Lifetime in seconds.
+          example: 3600
+        user:
+          $ref: '#/components/schemas/User'
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fullName:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [customer, staff]
+    Dashboard:
+      type: object
+      properties:
+        accountNumber:
+          type: string
+        currency:
+          type: string
+          example: NPR
+        balance:
+          type: string
+          example: '48749.50'
+        recentTransactions:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/Transaction'
+    Beneficiary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        accountNumber:
+          type: string
+        bankName:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    BeneficiaryRequest:
+      type: object
+      required: [name, accountNumber, bankName]
+      properties:
+        name:
+          type: string
+          example: Sita Gurung
+        accountNumber:
+          type: string
+          description: 8 to 20 digits.
+          example: '100100200301'
+        bankName:
+          type: string
+          example: Nabil Bank
+    TransferRequest:
+      type: object
+      required: [beneficiaryId, amount]
+      properties:
+        beneficiaryId:
+          type: string
+          format: uuid
+        amount:
+          type: string
+          description: Positive decimal string, at most 2 decimals, at most 1000000.00, no signs or exponents.
+          example: '1250.50'
+        note:
+          type: string
+          maxLength: 255
+    TransactionStatus:
+      type: string
+      enum: [completed, flagged, approved]
+    Transaction:
+      type: object
+      required: [id, reference, beneficiaryName, beneficiaryAccountNumber, amount, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+          example: AX20261203EE5SUF5D
+        fromAccountId:
+          type: string
+          format: uuid
+        beneficiaryId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Null after the beneficiary was deleted. The copied name and account number remain.
+        beneficiaryName:
+          type: string
+        beneficiaryAccountNumber:
+          type: string
+        amount:
+          type: string
+          example: '1250.50'
+        note:
+          type: string
+          nullable: true
+        status:
+          $ref: '#/components/schemas/TransactionStatus'
+        createdAt:
+          type: string
+          format: date-time
+    TransactionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Transaction'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        total:
+          type: integer
+    StaffTransaction:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        reference:
+          type: string
+        customerName:
+          type: string
+        customerEmail:
+          type: string
+          format: email
+        beneficiaryName:
+          type: string
+        beneficiaryAccountNumber:
+          type: string
+        amount:
+          type: string
+        status:
+          $ref: '#/components/schemas/TransactionStatus'
+        reviewedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    StaffTransactionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StaffTransaction'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        total:
+          type: integer
