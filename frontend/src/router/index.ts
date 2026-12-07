@@ -56,8 +56,12 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: '/staff',
-    name: 'staff',
-    component: () => import('@/views/StaffPlaceholderView.vue'),
+    redirect: '/staff/transactions',
+  },
+  {
+    path: '/staff/transactions',
+    name: 'staff-transactions',
+    component: () => import('@/views/StaffTransactionsView.vue'),
     meta: { requiresAuth: true, role: 'staff' },
   },
   {
@@ -67,7 +71,7 @@ export const routes: RouteRecordRaw[] = [
 ]
 
 function homeForRole(role: UserRole | undefined): string {
-  return role === 'staff' ? '/staff' : '/dashboard'
+  return role === 'staff' ? '/staff/transactions' : '/dashboard'
 }
 
 /**

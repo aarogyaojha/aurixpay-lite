@@ -92,6 +92,36 @@ export interface HistoryPageResponse {
   total: number
 }
 
+/** Allowed target statuses for staff review actions. */
+export type StaffReviewStatus = 'flagged' | 'approved'
+
+/** Transaction row enriched with customer info for staff review. */
+export interface StaffTransaction {
+  id: string
+  reference: string
+  customerName: string
+  customerEmail: string
+  beneficiaryName: string
+  beneficiaryAccountNumber: string
+  amount: string
+  status: TransactionStatus
+  reviewedAt: string | null
+  createdAt: string
+}
+
+/** Paginated transaction list returned by GET /api/v1/staff/transactions. */
+export interface StaffHistoryPageResponse {
+  items: StaffTransaction[]
+  page: number
+  pageSize: number
+  total: number
+}
+
+/** Request payload for PATCH /api/v1/staff/transactions/:id/status. */
+export interface UpdateTransactionStatusRequest {
+  status: StaffReviewStatus
+}
+
 /** Single field validation message returned by the backend error contract. */
 export interface ApiFieldError {
   field: string

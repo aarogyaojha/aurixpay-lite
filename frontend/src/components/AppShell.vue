@@ -1,6 +1,6 @@
 <!-- Authenticated application shell with responsive navigation bar and logout action. -->
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import ToastContainer from './ToastContainer.vue'
@@ -11,12 +11,22 @@ const auth = useAuthStore()
 
 const mobileMenuOpen = ref(false)
 
-const navItems = [
+const customerNavItems = [
   { to: '/dashboard', label: 'Dashboard' },
   { to: '/beneficiaries', label: 'Beneficiaries' },
   { to: '/send', label: 'Send money' },
   { to: '/history', label: 'History' },
 ]
+
+const staffNavItems = [{ to: '/staff/transactions', label: 'Transactions' }]
+
+const navItems = computed(() =>
+  auth.user?.role === 'staff' ? staffNavItems : customerNavItems,
+)
+
+const homePath = computed(() =>
+  auth.user?.role === 'staff' ? '/staff/transactions' : '/dashboard',
+)
 
 function isActive(path: string): boolean {
   return route.path === path
@@ -35,7 +45,7 @@ function handleLogout(): void {
       <div class="mx-auto flex max-w-5xl items-center justify-between px-4 py-3">
         <div class="flex items-center gap-6">
           <RouterLink
-            to="/dashboard"
+            :to="homePath"
             class="text-base font-bold tracking-tight text-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
           >
             AurixPay Lite
