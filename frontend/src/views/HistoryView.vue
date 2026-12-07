@@ -1,6 +1,6 @@
-<!-- Paginated customer transaction history synced with URL query parameters. -->
+<!-- Paginated customer transaction history with debounced search synced with URL query parameters. -->
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
 import { listTransactions } from '@/api/transactions'
@@ -14,15 +14,18 @@ import { formatLocalDateTime } from '@/utils/date'
 import { formatMoney } from '@/utils/money'
 
 const ALLOWED_PAGE_SIZES = [10, 25, 50] as const
+const SEARCH_DEBOUNCE_MS = 300
 
 const route = useRoute()
 const router = useRouter()
 
 const loading = ref(true)
+const searching = ref(false)
 const errorMessage = ref<string | null>(null)
 const data = ref<HistoryPageResponse | null>(null)
 
 const pageSizeSelectId = useId()
+const searchInputId = useId()
 
 function parsePositiveInt(raw: unknown, fallback: number): number {
   if (typeof raw !== 'string') return fallback
@@ -35,8 +38,16 @@ function parseAllowedPageSize(raw: unknown): number {
   return (ALLOWED_PAGE_SIZES as readonly number[]).includes(n) ? n : 10
 }
 
+function parseQueryString(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
 const currentPage = computed(() => parsePositiveInt(route.query.page, 1))
 const currentPageSize = computed(() => parseAllowedPageSize(route.query.pageSize))
+const currentQ = computed(() => parseQueryString(route.query.q))
+
+const searchInput = ref(currentQ.value)
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
 const totalPages = computed(() => {
   if (!data.value || data.value.total === 0) return 1
@@ -45,24 +56,35 @@ const totalPages = computed(() => {
 
 async function fetchHistory(): Promise<void> {
   loading.value = true
+  searching.value = currentQ.value !== ''
   errorMessage.value = null
   try {
-    data.value = await listTransactions(currentPage.value, currentPageSize.value)
+    data.value = await listTransactions(
+      currentPage.value,
+      currentPageSize.value,
+      currentQ.value || undefined,
+    )
   } catch (err) {
     errorMessage.value =
       err instanceof ApiError ? err.message : 'Unable to load transaction history.'
   } finally {
     loading.value = false
+    searching.value = false
   }
 }
 
-function updateQuery(nextPage: number, nextPageSize: number): void {
+function updateQuery(nextPage: number, nextPageSize: number, nextQ = currentQ.value): void {
+  const query: Record<string, string> = {
+    page: String(nextPage),
+    pageSize: String(nextPageSize),
+  }
+  const trimmedQ = nextQ.trim()
+  if (trimmedQ !== '') {
+    query.q = trimmedQ
+  }
   void router.replace({
     path: '/history',
-    query: {
-      page: String(nextPage),
-      pageSize: String(nextPageSize),
-    },
+    query,
   })
 }
 
@@ -72,13 +94,51 @@ function handlePageSizeChange(event: Event): void {
   updateQuery(1, nextSize)
 }
 
+function clearSearch(): void {
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  searchInput.value = ''
+  if (currentQ.value !== '') {
+    updateQuery(1, currentPageSize.value, '')
+  }
+}
+
+watch(searchInput, (nextVal) => {
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  const trimmed = nextVal.trim()
+  if (trimmed === currentQ.value) {
+    return
+  }
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null
+    updateQuery(1, currentPageSize.value, trimmed)
+  }, SEARCH_DEBOUNCE_MS)
+})
+
+watch(currentQ, (nextQ) => {
+  if (searchInput.value.trim() !== nextQ) {
+    searchInput.value = nextQ
+  }
+})
+
 watch(
-  [currentPage, currentPageSize],
+  [currentPage, currentPageSize, currentQ],
   () => {
     void fetchHistory()
   },
   { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer)
+  }
+})
 </script>
 
 <template>
@@ -107,6 +167,35 @@ watch(
         </div>
       </div>
 
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div class="w-full sm:max-w-md">
+          <label :for="searchInputId" class="block text-sm font-medium text-slate-700">
+            Search transactions
+          </label>
+          <div class="mt-1 flex items-center gap-2">
+            <input
+              :id="searchInputId"
+              v-model="searchInput"
+              type="search"
+              maxlength="100"
+              placeholder="Beneficiary, reference, or amount"
+              class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-indigo-600"
+            />
+            <BaseButton
+              v-if="searchInput.length > 0 || currentQ !== ''"
+              type="button"
+              variant="secondary"
+              @click="clearSearch"
+            >
+              Clear
+            </BaseButton>
+          </div>
+        </div>
+        <p v-if="searching" class="text-sm font-medium text-indigo-600" role="status">
+          Searching...
+        </p>
+      </div>
+
       <LoadingSkeleton v-if="loading" :lines="6" />
 
       <InlineAlert
@@ -123,9 +212,15 @@ watch(
         aria-label="Transactions"
       >
         <div v-if="data.items.length === 0" class="p-8 text-center">
-          <p class="text-sm font-medium text-slate-800">No transactions found</p>
+          <p class="text-sm font-medium text-slate-800">
+            {{ currentQ !== '' ? 'No transactions match your search' : 'No transactions found' }}
+          </p>
           <p class="mt-1 text-sm text-slate-500">
-            Completed transfers will appear here in newest-first order.
+            {{
+              currentQ !== ''
+                ? 'Try a different beneficiary name, reference, or exact amount.'
+                : 'Completed transfers will appear here in newest-first order.'
+            }}
           </p>
         </div>
 

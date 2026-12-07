@@ -9,11 +9,19 @@ export function createTransfer(payload: TransferRequest): Promise<Transaction> {
   })
 }
 
-/** Fetches a paginated slice of the customer's transaction history. */
-export function listTransactions(page: number, pageSize: number): Promise<HistoryPageResponse> {
+/** Fetches a paginated slice of the customer's transaction history, optionally filtered by q. */
+export function listTransactions(
+  page: number,
+  pageSize: number,
+  q?: string,
+): Promise<HistoryPageResponse> {
   const params = new URLSearchParams({
     page: String(page),
     pageSize: String(pageSize),
   })
+  const trimmed = q?.trim()
+  if (trimmed) {
+    params.set('q', trimmed)
+  }
   return request<HistoryPageResponse>(`/api/v1/transactions?${params.toString()}`)
 }
