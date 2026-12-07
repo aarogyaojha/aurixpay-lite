@@ -59,3 +59,9 @@
 - Catch-up lag: After an OpenSearch outage, the Kafka indexer consumer catches up from its last committed offset, so recently created transfers may temporarily miss in OpenSearch until catch-up completes.
 - Result window: Customer search enforces a 10,000 result pagination window (`from + size <= 10000`) and returns `400 VALIDATION_FAILED` beyond that limit.
 - Fallback behavior: PostgreSQL search fallback triggers only when OpenSearch returns an error or exceeds `SEARCH_TIMEOUT` (default 2s), never for empty result sets.
+
+## Staff Review (Step 7)
+
+- Staff actions are recorded in `reviewed_by` and `reviewed_at` on `transactions` only; they are not published as Kafka events and are not audited by `notification-service`.
+- A staff status change (`flagged` or `approved`) is not re-indexed in OpenSearch because transaction status is not indexed and customer search hydrates status from PostgreSQL.
+- There is no flagged-reason note field on staff status updates.

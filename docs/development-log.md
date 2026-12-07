@@ -368,3 +368,28 @@ No new Go dependency was added, and the frontend was not changed.
 - Go: `go vet ./...`, `go test ./...`, and `go vet -tags integration ./...` passed (including `internal/txsearch` and `internal/transaction` tests).
 - Frontend: `npm run lint`, `npm run type-check`, `npm test -- --run` (7 files, 57 tests), and `npm run build` passed.
 - Full-stack (`/tmp/verify6b.sh`): Blocked because no Docker daemon is running (`unix:///var/run/docker.sock` and `unix:///home/aarogya-ojha/.docker/desktop/docker.sock` do not exist).
+
+## Step 7: Staff Transaction Review
+
+### Summary
+- Added `services/account-service/internal/staff` (`model.go`, `repository.go`, `service.go`, `handler.go`) with `GET /api/v1/staff/transactions` (parameterized dynamic filters for `status`, `from`/`to` UTC dates, `minAmount`/`maxAmount`, and pagination) and `PATCH /api/v1/staff/transactions/{id}/status` (`flagged` or `approved`, `FOR UPDATE` row lock, `409 CONFLICT` on no-op, post-commit `dashboard:{ownerID}` cache invalidation).
+- Updated `services/account-service/cmd/seed/main.go` so Alice's seeded history includes `flagged` and `approved` rows alongside `completed` rows.
+- Replaced `StaffPlaceholderView` with `frontend/src/views/StaffTransactionsView.vue` at `/staff/transactions`, added `frontend/src/api/staff.ts`, updated `AppShell.vue` navigation for staff vs customer roles, and added Vitest coverage.
+
+### Verification Output
+- Go: `go vet ./...`, `go test ./...`, and `go vet -tags integration ./...` passed (including `internal/staff` repository, service, and handler tests).
+- Frontend: `npm run lint`, `npm run type-check`, `npm test -- --run` (8 files, 61 tests), and `npm run build` passed.
+- Full-stack (`/tmp/verify7.sh`):
+  - `staff list unfiltered | HTTP/1.1 200 OK | total=8 items=8`
+  - `staff list status=flagged | HTTP/1.1 200 OK | total=2 items=2`
+  - `staff list date range | HTTP/1.1 200 OK | total=7 items=7`
+  - `staff list amount range | HTTP/1.1 200 OK | total=6 items=6`
+  - `staff list bad range | HTTP/1.1 400 Bad Request | error=VALIDATION_FAILED`
+  - `alice dashboard before | HTTP/1.1 200 OK | recent0_status=completed`
+  - `staff patch flagged | HTTP/1.1 200 OK | id=bda598e4-5f8c-4844-8ad5-6305b95ad5f7 status=flagged`
+  - `staff patch flagged again | HTTP/1.1 409 Conflict | error=CONFLICT`
+  - `staff patch unknown id | HTTP/1.1 404 Not Found | error=NOT_FOUND`
+  - `alice dashboard after | HTTP/1.1 200 OK | recent0_status=flagged`
+  - `alice on staff list | HTTP/1.1 403 Forbidden | error=FORBIDDEN`
+  - `bob on staff list | HTTP/1.1 403 Forbidden | error=FORBIDDEN`
+  - `no token on staff list | HTTP/1.1 401 Unauthorized | error=UNAUTHORIZED`

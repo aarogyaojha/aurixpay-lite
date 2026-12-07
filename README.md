@@ -235,3 +235,10 @@ npm run build
 - [Architecture Decisions](docs/decisions.md)
 - [Development Log](docs/development-log.md)
 - [Notes, Assumptions, and Limitations](docs/NOTES.md)
+
+### Staff endpoints
+
+| Method | Path | Role | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/staff/transactions` | `staff` | List transactions with optional `status`, `from`, `to`, `minAmount`, `maxAmount`, `page`, `pageSize` filters |
+| `PATCH` | `/api/v1/staff/transactions/{id}/status` | `staff` | Update transaction status to `flagged` or `approved` |
