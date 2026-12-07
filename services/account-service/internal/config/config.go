@@ -214,15 +214,6 @@ func LoadReindex() (ReindexConfig, error) {
 		openSearchIndex = defaultOpenSearchIndex
 	}
 
-	searchTimeout := defaultSearchTimeout
-	if rawSearchTimeout := strings.TrimSpace(os.Getenv("SEARCH_TIMEOUT")); rawSearchTimeout != "" {
-		parsed, err := time.ParseDuration(rawSearchTimeout)
-		if err != nil || parsed <= 0 {
-			errs = append(errs, errors.New("SEARCH_TIMEOUT must be a positive duration (for example 2s)"))
-		} else {
-			searchTimeout = parsed
-		}
-	}
 	return ReindexConfig{
 		DatabaseURL:     databaseURL,
 		OpenSearchURL:   openSearchURL,

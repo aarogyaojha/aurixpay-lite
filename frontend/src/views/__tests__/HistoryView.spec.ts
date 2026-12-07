@@ -29,7 +29,10 @@ describe('HistoryView', () => {
     sessionStorage.clear()
   })
 
-  async function mountHistoryView(initialPath = '/history', fetchImpl?: typeof fetch) {
+  async function mountHistoryView(
+    initialPath = '/history',
+    fetchImpl?: ReturnType<typeof vi.fn<typeof fetch>>,
+  ) {
     const mockFetch =
       fetchImpl ??
       vi.fn<typeof fetch>(async () => {
