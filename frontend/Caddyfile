@@ -1,0 +1,26 @@
+{
+	auto_https disable_redirects
+}
+
+localhost:8443 {
+	# Caddy generates and stores its local-CA certificate at runtime.
+	tls internal
+
+	encode gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+	}
+
+	handle /api/* {
+		reverse_proxy account-service:8080
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}
