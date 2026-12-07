@@ -1,67 +1,148 @@
-# Architecture Overview
+# Architecture
 
-**TL;DR:** `account-service` commits completed transfers and their events together in `account_db`. A polling outbox relay publishes to single-node KRaft Kafka; notification and search consumers persist their results before committing offsets. Delivery is at least once, with database uniqueness and OpenSearch document IDs making redelivery idempotent.
+**TL;DR:** A Vue 3 app behind a Caddy HTTPS edge talks to `account-service` (Go), which owns accounts, transfers, search and staff review in PostgreSQL. Every completed transfer writes an outbox row in the same database transaction. A relay publishes it to Kafka, where `notification-service` (Go) writes audit logs and notifications and an indexer keeps OpenSearch in sync. Delivery is at least once and every consumer is idempotent.
 
-## Components
-
-| Component | Responsibility | Local endpoint |
-| :--- | :--- | :--- |
-| PostgreSQL | Separate `account_db` and `notification_db` databases | `127.0.0.1:5432` |
-| Redis | Dashboard cache for `account-service` | `127.0.0.1:6379` |
-| `account-service` | Auth, customer endpoints, transfers, outbox relay | `127.0.0.1:8080` |
-| Kafka | Single-node KRaft broker and event topics | Internal `kafka:9092`, no host port |
-| `notification-service` | Consumer group, audit and notification writes, health | `127.0.0.1:8081` |
-| OpenSearch | Single-node transaction index, no replicas | `127.0.0.1:9200` |
-| Vue frontend | Customer SPA, run locally with Vite | `localhost:5173` |
-
-Compose runs Kafka 4.4.0 with a 768 MiB memory limit and a named data volume. Kafka's PLAINTEXT listener is private to the Compose network for local development. The initializer creates `transaction-events` with three partitions and `transaction-events.dlq` with one partition. Automatic topic creation is disabled. OpenSearch 3.10.1 is single-node, has a 1 GiB memory limit with a 512 MiB heap, disables the security plugin for local development, and binds its port to loopback only.
-
-## Completed Transfer Event Flow
+## System diagram
 
 ```mermaid
 flowchart LR
-    API["POST /api/v1/transfers"] --> TX["Postgres transaction"]
-    TX --> ACCT[("account_db: accounts, transactions")]
-    TX --> OUTBOX[("outbox_events")]
-    OUTBOX --> RELAY["Polling outbox relay"]
-    RELAY -->|synchronous, acks=all| TOPIC["Kafka: transaction-events"]
-    TOPIC --> CONSUMER["notification-service group"]
-    TOPIC --> INDEXER["search-indexer group"]
-    CONSUMER -->|one DB transaction| AUDIT[("notification_db: audit_logs")]
-    CONSUMER -->|same DB transaction| NOTIFS[("notification_db: notifications")]
-    CONSUMER -->|after DB commit| OFFSET["Kafka offset commit"]
-    CONSUMER -->|malformed or unsupported| DLQ["transaction-events.dlq"]
-    INDEXER -->|bulk writes| SEARCH[("OpenSearch: transactions-v1")]
-    ACCT -->|keyset batches of 500| REINDEX["/app/reindex"]
-    REINDEX --> SEARCH
+    U["Browser"] -->|"HTTPS :8443"| W["web: Caddy + Vue SPA"]
+    W -->|"/api/*"| A["account-service (Go)"]
+    A --> PG[("PostgreSQL: account_db")]
+    A --> R[("Redis: dashboard cache")]
+    A <-->|"index writes and search"| OS[("OpenSearch")]
+    A -->|"outbox relay"| K{{"Kafka: transaction-events"}}
+    K -->|"notification-service group"| N["notification-service (Go)"]
+    K -->|"search-indexer group"| A
+    N --> NDB[("PostgreSQL: notification_db")]
+    K -.->|"poison records"| D["transaction-events.dlq"]
 ```
 
-### Transfer and relay
+| Component | Role |
+| :--- | :--- |
+| `web` (Caddy) | Serves the SPA, proxies `/api/*`, terminates local HTTPS (internal CA), sets security headers. The only intended entry point (`https://localhost:8443`). |
+| `account-service` | Auth (JWT), customer endpoints, transfers, staff review, search API, outbox relay and search indexer. |
+| `notification-service` | Consumes transfer events, writes `audit_logs` and `notifications` to its own database. |
+| PostgreSQL | One container, two databases (`account_db`, `notification_db`), each owned by one service. |
+| Redis | Per-user dashboard cache (60 s TTL). |
+| Kafka | Single-node KRaft broker, topic `transaction-events` (3 partitions) and `transaction-events.dlq`. |
+| OpenSearch | Single-node index `transactions-v1` used for customer search. |
 
-`account-service` locks the beneficiary and sender account, debits the sender, inserts the completed transaction and inserts its version 1 `transfer.completed` event into `outbox_events` in one PostgreSQL transaction. A rollback therefore preserves both the prior balance and the absence of an event. Amounts remain decimal strings in the payload.
+## Money transfer data flow
 
-The relay polls every 500 ms by default. In one database transaction it selects unpublished rows in ascending id order using `FOR UPDATE SKIP LOCKED`, produces the batch synchronously with an idempotent franz-go producer and all acknowledgements, then sets `published_at` only after successful produce. The partial index on `(id) WHERE published_at IS NULL` supports this query. `SKIP LOCKED` lets concurrent relay workers claim other rows without waiting on rows already locked by another worker.
+```mermaid
+sequenceDiagram
+    participant C as Customer
+    participant A as account-service
+    participant P as PostgreSQL
+    participant R as Redis
+    participant K as Kafka
+    participant N as notification-service
+    participant S as OpenSearch
+    C->>A: POST /api/v1/transfers (JWT)
+    A->>P: BEGIN
+    A->>P: SELECT beneficiary FOR SHARE
+    A->>P: SELECT sender account FOR UPDATE
+    A->>P: check balance, UPDATE balance
+    A->>P: INSERT transaction and outbox event
+    A->>P: COMMIT
+    A->>R: DEL dashboard cache key
+    A-->>C: 201 Created
+    Note over A,S: asynchronous, at least once
+    A->>K: relay publishes outbox rows, then marks them published
+    K->>N: write audit log and notification, then commit offset
+    K->>S: indexer bulk writes (document id = transaction id)
+```
 
-The Kafka message key is `fromAccountId`, preserving ordering for one account within its partition. Headers carry `event_id` and `event_type`. Delivery is at least once: a crash after Kafka accepts a batch but before the database transaction commits can cause that batch to be produced again. Consumers must therefore be idempotent. `account-service` health checks Postgres and Redis only, not Kafka, so transfers continue to commit outbox rows while the broker is unavailable.
+1. **Validation.** The amount is a decimal string parsed into integer paisa (no floats): positive, at most 2 decimals, at most 1,000,000.00.
+2. **One database transaction.** The beneficiary row is locked `FOR SHARE` (a concurrent delete waits), then the sender account `FOR UPDATE`. The row lock serializes concurrent transfers, so the balance read after the lock is current and overdraft is impossible. A concurrency test sends 20 parallel transfers of 100.00 from a 1000.00 balance and asserts exactly 10 succeed.
+3. **Outbox.** The `transfer.completed` event (versioned JSON payload) is inserted in the same transaction. If the transaction rolls back, no event exists. If Kafka is down, transfers still succeed and events wait in the table.
+4. **Relay.** Polls every 500 ms, selects unpublished rows `FOR UPDATE SKIP LOCKED` in id order, produces synchronously with `acks=all` and an idempotent producer, and sets `published_at` only after Kafka acknowledges. A hard 10 s deadline keeps the database transaction from staying open during an outage. A crash between produce and commit republishes the batch, which is why consumers must be idempotent.
+5. **Consumers.** `notification-service` writes the audit log and notification in one database transaction (`source_event_id` is unique, inserts use `ON CONFLICT DO NOTHING`), then commits the Kafka offset. The indexer bulk-writes to OpenSearch using the transaction id as the document id, so redelivery overwrites. Malformed or unsupported events go to the DLQ and are committed so they cannot block a partition. Transient errors retry with capped backoff.
+6. **Cache.** The dashboard cache key is deleted after commit (detached context, short timeout). A failure to delete only logs a warning. A reader that loaded data just before the commit can still re-cache a stale value, bounded by the 60 s TTL.
 
-### Notification consumer
+## Search
 
-`notification-service` consumes `transaction-events` as group `notification-service` with automatic offset commits disabled. A supported `transfer.completed` version 1 record creates `audit_logs` and `notifications` together, with unique `source_event_id` values in the form `account-service:{outbox id}`. Both inserts use `ON CONFLICT DO NOTHING`, so replay cannot duplicate either row. The amount is interpolated as a string, without floating-point conversion.
+Customer search (`GET /api/v1/transactions?q=`) is search then hydrate:
 
-The consumer synchronously commits an offset only after the database transaction succeeds. A transient database or Kafka error leaves the offset uncommitted and processing retries with capped backoff. Unknown event types are logged at debug level and committed. Malformed JSON or an unsupported version is published to the DLQ with an error header, then committed so a poison record cannot block the partition. `notification-service` health checks Postgres and a Kafka ping within two seconds; it reports the failed dependency.
+1. OpenSearch returns matching transaction ids. The request is built from Go maps (never `query_string`), always filtered by the caller's `userId`, and matches beneficiary name (prefix), reference and, for numeric input, amount.
+2. The rows are loaded from PostgreSQL filtered to the caller's account, in OpenSearch order. Status is therefore always current and authorization never rests on the index.
+3. If OpenSearch errors or exceeds `SEARCH_TIMEOUT` (2 s), the service logs a warning and runs a PostgreSQL search with the same filters. The `X-Search-Backend` response header reports which backend answered.
 
-### Search indexing
+**How the index is kept in sync.** Only fields that never change after insert are indexed (id, user, reference, beneficiary name and account number, amount, date), so staff status changes need no re-index. Live changes arrive through the outbox, Kafka and the `search-indexer` consumer group. The `/app/reindex` command rebuilds the index from PostgreSQL in keyset batches of 500 and is the safety net for gaps and for the demo seed data, which is inserted directly. A one-shot `seed` service runs seed and reindex on `docker compose up`.
 
-The `search-indexer` group runs inside `account-service`, independently of its HTTP health check. It polls up to 100 records with a 500 ms fetch wait, then bulk-indexes version 1 `transfer.completed` events. Strict mappings admit only the transaction ID, user ID, sender account, reference, beneficiary snapshot, decimal-string amount, and creation time. Mutable status is excluded so a later staff status change does not require reindexing. The transaction ID is the OpenSearch `_id`, so retries overwrite the same document.
+## Database schema (`account_db`)
 
-Offsets are committed only after every bulk item succeeds or a permanent 4xx item has been published to the DLQ. Request failures, 429 responses, and 5xx item errors retry without committing. Malformed payloads and unsupported versions are dead-lettered; unknown event types are committed for forward compatibility. Account health and transfers do not depend on Kafka or OpenSearch.
+```mermaid
+erDiagram
+    users ||--o| accounts : owns
+    users ||--o{ beneficiaries : saves
+    accounts ||--o{ transactions : sends
+    beneficiaries |o--o{ transactions : "referenced by"
+    users |o--o{ transactions : "reviews"
+    users {
+        uuid id PK
+        text email UK
+        text password_hash
+        text role "customer or staff"
+    }
+    accounts {
+        uuid id PK
+        uuid user_id UK
+        text account_number UK
+        numeric balance "CHECK balance >= 0"
+        text currency
+    }
+    beneficiaries {
+        uuid id PK
+        uuid user_id FK
+        text account_number "unique per user"
+        text bank_name
+    }
+    transactions {
+        uuid id PK
+        text reference UK
+        uuid from_account_id FK
+        uuid beneficiary_id "nullable, SET NULL on delete"
+        text beneficiary_name "copied at transfer time"
+        numeric amount "CHECK amount > 0"
+        text status "completed, flagged or approved"
+        uuid reviewed_by FK
+        timestamptz reviewed_at
+        timestamptz created_at
+    }
+    outbox_events {
+        bigint id PK
+        text event_type
+        jsonb payload
+        timestamptz published_at "null until published"
+    }
+```
 
-The Compose `seed` service runs the development seed and `/app/reindex` once per container start. It reports healthy when complete, then exits after a short health-check window so `docker compose up --wait` can verify initialization. Reindex reads `transactions` joined to `accounts` in ascending ID keyset batches of 500 and uses the same document ID and strict mapping. It can be run again safely to rebuild or catch up the index.
+| Index | Reason |
+| :--- | :--- |
+| `transactions (from_account_id, created_at DESC)` | Dashboard and history: newest transactions of one account. |
+| `transactions (status, created_at DESC)` | Staff list filtered by status and date. |
+| `outbox_events (id) WHERE published_at IS NULL` | Partial index: the relay only reads the small unpublished set. |
+| `notifications (user_id, created_at DESC)` (`notification_db`) | A user's notifications, newest first. |
 
-## Existing Customer Frontend
+`notification_db` holds `audit_logs` and `notifications`, both with a unique `source_event_id` that makes redelivery harmless. The beneficiary name and account number are copied onto each transaction so history survives beneficiary deletion and the search index needs no join. Money is `NUMERIC(14,2)`, never a float. Migrations are embedded in each service and run on startup.
 
-The Vue 3 frontend runs locally and uses Vite's `/api` proxy to reach `account-service`. Its auth store, role guards, customer views, and string plus `BigInt` money helpers remain independent of the event pipeline. The frontend is not part of Docker Compose.
+## Security
 
-## Planned
+- **Authentication:** bcrypt (cost 12) password hashes; HS256 JWT with the algorithm pinned on parse and issuer, expiry and issued-at enforced. Wrong email and wrong password return the same error, and an unknown email still runs a dummy bcrypt compare to hide timing differences.
+- **Authorization:** `customer` and `staff` roles enforced by middleware on every route. Other users' resources return 404 so ids cannot be probed. Customer data is always filtered by the caller's account.
+- **Input handling:** parameterized SQL everywhere (the staff filter builder appends fixed fragments with positional parameters), strict money parser, 1 MiB body limit, server timeouts.
+- **Transport and browser:** HTTPS through Caddy with a self-signed local certificate, plus CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` headers.
+- **Secrets and containers:** no secrets in git (only `.env.example`); Go services run as non-root with `no-new-privileges`, dropped capabilities and a read-only filesystem.
 
-Transaction search endpoints, staff review endpoints and review events, notification read APIs, DLQ replay tooling, and a notification UI are not implemented.
+## Why this approach
+
+- **Outbox instead of publishing inside the request:** the database commit and the event can never disagree, and a Kafka outage does not stop transfers.
+- **Kafka plus idempotent consumers:** services stay decoupled, and replay or redelivery is safe by construction.
+- **Search then hydrate:** OpenSearch gives fast prefix search, while PostgreSQL stays the source of truth for status and access control. The PostgreSQL fallback keeps search working if OpenSearch is unavailable.
+- **Row lock instead of optimistic retries:** simple, correct for single-row contention, and easy to prove with the concurrency test.
+- **One PostgreSQL container, two databases:** keeps each service's data separate while fitting an 8 GB laptop. Every container has a memory limit, and the whole stack measured about 1 GiB at rest.
+- **Caddy as same-origin edge:** one HTTPS origin for the SPA and the API, so no CORS configuration.
+
+More detail: `docs/decisions.md` (decision log), `docs/NOTES.md` (assumptions and limitations), `docs/openapi.yaml` (API), `docs/development-log.md` (build history).
