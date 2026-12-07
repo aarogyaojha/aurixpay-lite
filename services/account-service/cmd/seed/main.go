@@ -35,6 +35,7 @@ type seedTransaction struct {
 	benAcctNumber string
 	amount        string
 	note          string
+	status        string
 	daysAgo       int
 }
 
@@ -87,14 +88,14 @@ func run() error {
 	// Demo history for Alice so dashboard and paginated history have realistic rows on startup.
 	// Note: these seeded transactions are demo history only and do not reconcile with Alice's opening balance.
 	aliceHistory := []seedTransaction{
-		{reference: "AXSEED2026120101", benAcctNumber: "100100200301", amount: "1200.00", note: "Monthly internet bill", daysAgo: 15},
-		{reference: "AXSEED2026120102", benAcctNumber: "100100200302", amount: "450.50", note: "Lunch split", daysAgo: 13},
-		{reference: "AXSEED2026120103", benAcctNumber: "100100200301", amount: "3500.00", note: "Grocery reimbursement", daysAgo: 11},
-		{reference: "AXSEED2026120104", benAcctNumber: "100100200302", amount: "825.00", note: "Bookstore order", daysAgo: 9},
-		{reference: "AXSEED2026120105", benAcctNumber: "100100200301", amount: "2100.00", note: "Electricity share", daysAgo: 7},
-		{reference: "AXSEED2026120106", benAcctNumber: "100100200302", amount: "650.25", note: "Coffee beans", daysAgo: 5},
-		{reference: "AXSEED2026120107", benAcctNumber: "100100200301", amount: "4800.00", note: "Apartment maintenance", daysAgo: 3},
-		{reference: "AXSEED2026120108", benAcctNumber: "100100200302", amount: "990.00", note: "Ride share settle", daysAgo: 1},
+		{reference: "AXSEED2026120101", benAcctNumber: "100100200301", amount: "1200.00", note: "Monthly internet bill", status: "completed", daysAgo: 15},
+		{reference: "AXSEED2026120102", benAcctNumber: "100100200302", amount: "450.50", note: "Lunch split", status: "completed", daysAgo: 13},
+		{reference: "AXSEED2026120103", benAcctNumber: "100100200301", amount: "3500.00", note: "Grocery reimbursement", status: "flagged", daysAgo: 11},
+		{reference: "AXSEED2026120104", benAcctNumber: "100100200302", amount: "825.00", note: "Bookstore order", status: "completed", daysAgo: 9},
+		{reference: "AXSEED2026120105", benAcctNumber: "100100200301", amount: "2100.00", note: "Electricity share", status: "approved", daysAgo: 7},
+		{reference: "AXSEED2026120106", benAcctNumber: "100100200302", amount: "650.25", note: "Coffee beans", status: "completed", daysAgo: 5},
+		{reference: "AXSEED2026120107", benAcctNumber: "100100200301", amount: "4800.00", note: "Apartment maintenance", status: "flagged", daysAgo: 3},
+		{reference: "AXSEED2026120108", benAcctNumber: "100100200302", amount: "990.00", note: "Ride share settle", status: "completed", daysAgo: 1},
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -138,7 +139,7 @@ func run() error {
 			beneficiary_name, beneficiary_account_number,
 			amount, note, status, created_at
 		)
-		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6::numeric, $7, 'completed', $8)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6::numeric, $7, $8, $9)
 		ON CONFLICT (reference) DO NOTHING
 	`
 
@@ -197,7 +198,7 @@ func run() error {
 			return fmt.Errorf("lookup alice beneficiary %s: %w", h.benAcctNumber, err)
 		}
 		createdAt := baseNow.Add(-time.Duration(h.daysAgo) * 24 * time.Hour)
-		tag, err := tx.Exec(ctx, insertTxQuery, h.reference, aliceAcctID, benID, benName, benAcct, h.amount, h.note, createdAt)
+		tag, err := tx.Exec(ctx, insertTxQuery, h.reference, aliceAcctID, benID, benName, benAcct, h.amount, h.note, h.status, createdAt)
 		if err != nil {
 			return fmt.Errorf("insert demo tx %s: %w", h.reference, err)
 		}
