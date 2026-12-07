@@ -74,11 +74,11 @@ func TestListTransactionsHTTP(t *testing.T) {
 	}
 	router, tokens := newTestRouter(svc)
 
-	staffToken, err := tokens.Issue("staff-1", "staff")
+	staffToken, _, err := tokens.Issue("staff-1", "staff")
 	if err != nil {
 		t.Fatalf("issue staff token: %v", err)
 	}
-	custToken, err := tokens.Issue("cust-1", "customer")
+	custToken, _, err := tokens.Issue("cust-1", "customer")
 	if err != nil {
 		t.Fatalf("issue customer token: %v", err)
 	}
@@ -149,11 +149,11 @@ func TestUpdateStatusHTTP(t *testing.T) {
 	}
 	router, tokens := newTestRouter(svc)
 
-	staffToken, err := tokens.Issue("staff-1", "staff")
+	staffToken, _, err := tokens.Issue("staff-1", "staff")
 	if err != nil {
 		t.Fatalf("issue staff token: %v", err)
 	}
-	custToken, err := tokens.Issue("cust-1", "customer")
+	custToken, _, err := tokens.Issue("cust-1", "customer")
 	if err != nil {
 		t.Fatalf("issue customer token: %v", err)
 	}

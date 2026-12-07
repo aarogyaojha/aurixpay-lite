@@ -211,12 +211,13 @@ async function handleStatusAction(txId: string, nextStatus: StaffReviewStatus): 
         items: data.value.items.map((item) => (item.id === txId ? updated : item)),
       }
     }
-    toast.success(
+    toast.show(
       nextStatus === 'flagged' ? 'Transaction flagged for review.' : 'Transaction approved.',
+      'success',
     )
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : 'Unable to update transaction status.'
-    toast.error(msg)
+    toast.show(msg, 'error')
   } finally {
     const nextPending = { ...pendingIds.value }
     delete nextPending[txId]

@@ -36,7 +36,7 @@ describe('router guards', () => {
     expect(router.currentRoute.value.path).toBe('/dashboard')
   })
 
-  it('redirects staff users hitting customer routes to /staff placeholder', async () => {
+  it('redirects staff users hitting customer routes to /staff/transactions', async () => {
     sessionStorage.setItem(
       'aurixpay.auth',
       JSON.stringify({
@@ -51,6 +51,6 @@ describe('router guards', () => {
     await router.push('/send')
     await router.isReady()
 
-    expect(router.currentRoute.value.path).toBe('/staff')
+    expect(router.currentRoute.value.path).toBe('/staff/transactions')
   })
 })
