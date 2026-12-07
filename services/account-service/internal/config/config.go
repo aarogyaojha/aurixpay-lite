@@ -22,6 +22,7 @@ const (
 	defaultOutboxPublishTimeout = 10 * time.Second
 	defaultOpenSearchURL        = "http://opensearch:9200"
 	defaultOpenSearchIndex      = "transactions-v1"
+	defaultSearchTimeout        = 2 * time.Second
 )
 
 // Config holds validated settings required by the account-service HTTP server.
@@ -41,6 +42,7 @@ type Config struct {
 	OutboxPublishTimeout time.Duration
 	OpenSearchURL        string
 	OpenSearchIndex      string
+	SearchTimeout        time.Duration
 }
 
 // SeedConfig holds validated settings required by the database seed command.
@@ -129,6 +131,16 @@ func Load() (Config, error) {
 		openSearchIndex = defaultOpenSearchIndex
 	}
 
+	searchTimeout := defaultSearchTimeout
+	if rawSearchTimeout := strings.TrimSpace(os.Getenv("SEARCH_TIMEOUT")); rawSearchTimeout != "" {
+		parsed, err := time.ParseDuration(rawSearchTimeout)
+		if err != nil || parsed <= 0 {
+			errs = append(errs, errors.New("SEARCH_TIMEOUT must be a positive duration (for example 2s)"))
+		} else {
+			searchTimeout = parsed
+		}
+	}
+
 	// Secret length is checked strictly because weak HS256 keys enable offline brute-force attacks.
 	jwtSecret := os.Getenv("JWT_SECRET")
 	if len(jwtSecret) < minJWTSecretLen {
@@ -176,6 +188,7 @@ func Load() (Config, error) {
 		OutboxPublishTimeout: outboxPublishTimeout,
 		OpenSearchURL:        openSearchURL,
 		OpenSearchIndex:      openSearchIndex,
+		SearchTimeout:        searchTimeout,
 	}, nil
 }
 
@@ -199,6 +212,16 @@ func LoadReindex() (ReindexConfig, error) {
 	openSearchIndex := strings.TrimSpace(os.Getenv("OPENSEARCH_INDEX"))
 	if openSearchIndex == "" {
 		openSearchIndex = defaultOpenSearchIndex
+	}
+
+	searchTimeout := defaultSearchTimeout
+	if rawSearchTimeout := strings.TrimSpace(os.Getenv("SEARCH_TIMEOUT")); rawSearchTimeout != "" {
+		parsed, err := time.ParseDuration(rawSearchTimeout)
+		if err != nil || parsed <= 0 {
+			errs = append(errs, errors.New("SEARCH_TIMEOUT must be a positive duration (for example 2s)"))
+		} else {
+			searchTimeout = parsed
+		}
 	}
 	return ReindexConfig{
 		DatabaseURL:     databaseURL,

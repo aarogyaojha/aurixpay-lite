@@ -23,6 +23,7 @@ import (
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/search"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/txsearch"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
 	"github.com/go-chi/chi/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -158,7 +159,15 @@ func run() error {
 	txRunner := transaction.NewPgxTxRunner(pgPool)
 	txHistoryRepo := transaction.NewPgxHistoryRepository(pgPool)
 	txService := transaction.NewService(txRunner, txHistoryRepo, dashboardCache, logger)
-	txHandler := transaction.NewHandler(txService, logger)
+	txSearchRepo := txsearch.NewPgxRepository(pgPool)
+	txSearchService := txsearch.NewService(
+		openSearchAdapter{client: searchClient},
+		txSearchRepo,
+		txSearchRepo,
+		cfg.SearchTimeout,
+		logger,
+	)
+	txHandler := transaction.NewHandler(txService, logger).WithSearcher(txSearcherAdapter{svc: txSearchService})
 
 	healthHandler := httpx.HealthHandler(
 		pgPool,
@@ -219,4 +228,34 @@ func run() error {
 
 	logger.Info("account-service stopped cleanly", slog.String("port", cfg.HTTPPort))
 	return nil
+}
+
+type openSearchAdapter struct {
+	client *search.Client
+}
+
+func (a openSearchAdapter) Search(ctx context.Context, body []byte) (txsearch.IndexHits, error) {
+	res, err := a.client.Search(ctx, body)
+	if err != nil {
+		return txsearch.IndexHits{}, err
+	}
+	return txsearch.IndexHits{
+		IDs:   res.IDs,
+		Total: res.Total,
+	}, nil
+}
+
+type txSearcherAdapter struct {
+	svc *txsearch.Service
+}
+
+func (a txSearcherAdapter) Search(ctx context.Context, userID, q string, page, pageSize int) (*transaction.SearchResult, error) {
+	res, err := a.svc.Search(ctx, userID, q, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &transaction.SearchResult{
+		Page:    res.Page,
+		Backend: res.Backend,
+	}, nil
 }

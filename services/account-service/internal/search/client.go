@@ -44,6 +44,14 @@ type BulkItemResult struct {
 	Error string
 }
 
+// SearchResult holds document ids and total hit count returned by OpenSearch.
+type SearchResult struct {
+	// IDs contains the matched transaction document ids in OpenSearch order.
+	IDs []string
+	// Total is the total number of matching documents reported by OpenSearch.
+	Total int
+}
+
 // HTTPError reports an unsuccessful OpenSearch HTTP response.
 type HTTPError struct {
 	// StatusCode is the HTTP response status.
@@ -177,6 +185,51 @@ func (c *Client) BulkIndex(ctx context.Context, documents []Document) ([]BulkIte
 		return nil, fmt.Errorf("parse OpenSearch bulk response: %w", err)
 	}
 	return results, nil
+}
+
+// Search executes a raw JSON search request against the configured OpenSearch index.
+func (c *Client) Search(ctx context.Context, body []byte) (SearchResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.indexURL()+"/_search", bytes.NewReader(body))
+	if err != nil {
+		return SearchResult{}, fmt.Errorf("create OpenSearch search request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return SearchResult{}, fmt.Errorf("send OpenSearch search request: %w", err)
+	}
+	responseBody, readErr := readAndClose(resp.Body)
+	if readErr != nil {
+		return SearchResult{}, fmt.Errorf("read OpenSearch search response: %w", readErr)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return SearchResult{}, &HTTPError{StatusCode: resp.StatusCode, Body: string(responseBody)}
+	}
+
+	var parsed struct {
+		Hits struct {
+			Total struct {
+				Value int `json:"value"`
+			} `json:"total"`
+			Hits []struct {
+				ID string `json:"_id"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(responseBody, &parsed); err != nil {
+		return SearchResult{}, fmt.Errorf("parse OpenSearch search response: %w", err)
+	}
+
+	ids := make([]string, 0, len(parsed.Hits.Hits))
+	for _, hit := range parsed.Hits.Hits {
+		if hit.ID != "" {
+			ids = append(ids, hit.ID)
+		}
+	}
+	return SearchResult{
+		IDs:   ids,
+		Total: parsed.Hits.Total.Value,
+	}, nil
 }
 
 func (c *Client) indexURL() string {

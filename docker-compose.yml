@@ -115,6 +115,7 @@ services:
       KAFKA_BROKERS: kafka:9092
       OPENSEARCH_URL: ${OPENSEARCH_URL:-http://opensearch:9200}
       OPENSEARCH_INDEX: ${OPENSEARCH_INDEX:-transactions-v1}
+      SEARCH_TIMEOUT: ${SEARCH_TIMEOUT:-2s}
     depends_on:
       postgres:
         condition: service_healthy
@@ -150,6 +151,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/account_db?sslmode=disable
       OPENSEARCH_URL: ${OPENSEARCH_URL:-http://opensearch:9200}
       OPENSEARCH_INDEX: ${OPENSEARCH_INDEX:-transactions-v1}
+      SEARCH_TIMEOUT: ${SEARCH_TIMEOUT:-2s}
     depends_on:
       account-service:
         condition: service_healthy
