@@ -17,57 +17,24 @@
    cp .env.example .env
    ```
 
-2. Build and start PostgreSQL, Redis, Kafka, OpenSearch, both Go services, topic initialization, and the one-shot seed and reindex job:
+2. Build and start the full stack, including the seed and indexing job:
 
    ```bash
-   docker compose up -d --build --wait
+   docker compose up -d --build
    ```
 
-   Both Go services run embedded migrations on startup. Kafka uses PLAINTEXT only inside the private local Compose network. The seed job populates the demo data and index on startup, reports healthy when complete, and exits after a short health-check window so Compose `--wait` can complete.
+   The services run their migrations and the seed job populates demo data and the transaction index automatically.
 
-3. The `seed` service runs automatically during `docker compose up`. To seed and reindex manually:
+3. Open [https://localhost:8443](https://localhost:8443). Your browser will warn that the local certificate is self-signed; accept the warning to continue.
 
-   ```bash
-   docker compose exec account-service /app/seed
-   docker compose exec account-service /app/reindex
-   ```
+   Demo logins use the `SEED_PASSWORD` value in `.env.example`:
 
-4. Verify service health:
-
-   ```bash
-   curl http://127.0.0.1:8080/healthz
-   curl http://127.0.0.1:8081/healthz
-   ```
-
-5. Start the Vue 3 frontend dev server (proxies `/api` to `http://127.0.0.1:8080`):
-
-   ```bash
-   cd frontend
-   npm install
-   npm run dev
-   ```
-
-   Open `http://localhost:5173` in your browser.
-
-6. Inspect Kafka events, notification tables, and the transaction index:
-
-   ```bash
-   docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
-     --bootstrap-server kafka:9092 --topic transaction-events --from-beginning
-   docker compose exec postgres psql -U aurixpay -d notification_db \
-     -c 'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 10' \
-     -c 'SELECT * FROM notifications ORDER BY id DESC LIMIT 10'
-   curl http://127.0.0.1:9200/_cluster/health
-   curl http://127.0.0.1:9200/transactions-v1/_mapping
-   curl http://127.0.0.1:9200/transactions-v1/_count
-   curl 'http://127.0.0.1:9200/transactions-v1/_search?size=1'
-   ```
-
-7. Stop services (add `-v` to wipe database and Kafka volumes so Postgres init scripts can re-run):
-
-   ```bash
-   docker compose down
-   ```
+   | User | Email | Password |
+   | --- | --- | --- |
+   | Alice | `alice@aurix.test` | `dev-seed-password-change-me` |
+   | Bob | `bob@aurix.test` | `dev-seed-password-change-me` |
+   | Carol | `carol@aurix.test` | `dev-seed-password-change-me` |
+   | Staff | `staff@aurix.test` | `dev-seed-password-change-me` |
 
 ## Repository Layout
 

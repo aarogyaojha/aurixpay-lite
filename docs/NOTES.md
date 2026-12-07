@@ -65,3 +65,10 @@
 - Staff actions are recorded in `reviewed_by` and `reviewed_at` on `transactions` only; they are not published as Kafka events and are not audited by `notification-service`.
 - A staff status change (`flagged` or `approved`) is not re-indexed in OpenSearch because transaction status is not indexed and customer search hydrates status from PostgreSQL.
 - There is no flagged-reason note field on staff status updates.
+
+## HTTPS Edge (Step 8)
+
+- Local TLS uses Caddy's internal CA and a runtime-generated self-signed certificate. Browsers warn because the local CA is not trusted by default; removing the `caddy_data` volume regenerates the certificate.
+- The frontend Content-Security-Policy allows inline styles for the current UI.
+- Ports 8080, 8081, and 9200 remain published on loopback for development and debugging.
+- Local Caddy has no HTTP-to-HTTPS redirect and does not send HSTS.

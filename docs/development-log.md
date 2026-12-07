@@ -393,3 +393,28 @@ No new Go dependency was added, and the frontend was not changed.
   - `alice on staff list | HTTP/1.1 403 Forbidden | error=FORBIDDEN`
   - `bob on staff list | HTTP/1.1 403 Forbidden | error=FORBIDDEN`
   - `no token on staff list | HTTP/1.1 401 Unauthorized | error=UNAUTHORIZED`
+
+## Step 8: HTTPS Edge and Frontend Container
+
+### Summary
+
+- Added a multi-stage frontend image and Caddy HTTPS edge on `127.0.0.1:8443`, with SPA fallback, `/api/*` proxying, gzip, and the requested response security headers.
+- Caddy uses its internal CA for runtime-generated local certificates. No local HTTP redirect or HSTS is configured. The existing loopback development ports remain published.
+- The first startup attempt failed with `cap_drop: ALL` (`exec /usr/bin/caddy: operation not permitted`). Removed that setting from `web` only; Caddy then started and passed its healthcheck.
+- Updated the quick start with a single Compose command, local HTTPS instructions, and seeded demo logins.
+
+### Verification
+
+```text
+web: Up (healthy), 127.0.0.1:8443->8443/tcp
+HTTPS root: 200 2
+HTTPS history: 200 2
+content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'
+referrer-policy: no-referrer
+x-content-type-options: nosniff
+x-frame-options: DENY
+HTTPS login: status=200 role=customer
+Plain HTTP: status=400
+issuer=CN=Caddy Local Authority - ECC Intermediate
+web memory: 11.91MiB / 64MiB
+```
