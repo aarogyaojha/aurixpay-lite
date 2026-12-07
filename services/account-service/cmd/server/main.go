@@ -22,6 +22,7 @@ import (
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/outbox"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/platform"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/search"
+	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/staff"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/transaction"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/txsearch"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/user"
@@ -169,6 +170,10 @@ func run() error {
 	)
 	txHandler := transaction.NewHandler(txService, logger).WithSearcher(txSearcherAdapter{svc: txSearchService})
 
+	staffRepo := staff.NewPgxRepository(pgPool)
+	staffService := staff.NewService(staffRepo, dashboardCache, logger)
+	staffHandler := staff.NewHandler(staffService, logger)
+
 	healthHandler := httpx.HealthHandler(
 		pgPool,
 		httpx.PingerFunc(func(ctx context.Context) error {
@@ -190,6 +195,13 @@ func run() error {
 			cr.Delete("/beneficiaries/{id}", beneficiaryHandler.Delete)
 			cr.Post("/transfers", txHandler.CreateTransfer)
 			cr.Get("/transactions", txHandler.ListHistory)
+		})
+
+		r.Route("/staff", func(sr chi.Router) {
+			sr.Use(httpx.Authenticate(tokens, logger))
+			sr.Use(httpx.RequireRole("staff", logger))
+
+			sr.Get("/transactions", staffHandler.ListTransactions)
 		})
 	})
 
