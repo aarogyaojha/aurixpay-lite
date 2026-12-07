@@ -2,6 +2,7 @@ package staff
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/httpx"
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/money"
+	"github.com/go-chi/chi/v5"
 )
 
 const (
@@ -22,6 +24,7 @@ const (
 // StaffService defines staff transaction operations invoked by HTTP handlers.
 type StaffService interface {
 	ListTransactions(ctx context.Context, filter ListFilter) (*StaffHistoryPage, error)
+	UpdateStatus(ctx context.Context, txID, staffUserID, nextStatus string) (*StaffTransaction, error)
 }
 
 // Handler translates HTTP requests for staff transaction endpoints.
@@ -53,6 +56,62 @@ func (h *Handler) ListTransactions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+type updateStatusRequest struct {
+	Status string `json:"status"`
+}
+
+// UpdateStatus handles PATCH /api/v1/staff/transactions/{id}/status.
+func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
+	staffUserID, ok := httpx.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, r, h.logger, httpx.UnauthorizedError(httpx.CodeUnauthorized, "authentication required"))
+		return
+	}
+
+	txID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if !httpx.IsValidUUID(txID) {
+		httpx.WriteError(w, r, h.logger, httpx.ValidationError("invalid transaction id", httpx.FieldError{
+			Field:   "id",
+			Message: "id must be a valid UUID",
+		}))
+		return
+	}
+
+	var req updateStatusRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, r, h.logger, err)
+		return
+	}
+
+	nextStatus := strings.TrimSpace(req.Status)
+	if nextStatus != StatusFlagged && nextStatus != StatusApproved {
+		httpx.WriteError(w, r, h.logger, httpx.ValidationError("invalid status update", httpx.FieldError{
+			Field:   "status",
+			Message: "status must be flagged or approved",
+		}))
+		return
+	}
+
+	updated, err := h.service.UpdateStatus(r.Context(), txID, staffUserID, nextStatus)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrTransactionNotFound):
+			httpx.WriteError(w, r, h.logger, httpx.NotFoundError("transaction not found"))
+		case errors.Is(err, ErrStatusConflict):
+			httpx.WriteError(w, r, h.logger, &httpx.APIError{
+				Status:  http.StatusConflict,
+				Code:    "CONFLICT",
+				Message: "transaction already has the requested status",
+			})
+		default:
+			httpx.WriteError(w, r, h.logger, err)
+		}
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, updated)
 }
 
 func parseListFilter(r *http.Request) (ListFilter, []httpx.FieldError) {

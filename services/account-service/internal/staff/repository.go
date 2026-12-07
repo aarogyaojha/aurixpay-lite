@@ -2,16 +2,19 @@ package staff
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/aarogyaojha/aurixpay-lite/services/account-service/internal/money"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Repository defines database operations for staff transaction review.
 type Repository interface {
 	ListTransactions(ctx context.Context, filter ListFilter) (*StaffHistoryPage, error)
+	UpdateStatus(ctx context.Context, txID, staffUserID, nextStatus string) (*StaffTransaction, string, error)
 }
 
 // PgxRepository implements Repository against PostgreSQL.
@@ -137,4 +140,92 @@ func (r *PgxRepository) ListTransactions(ctx context.Context, filter ListFilter)
 		PageSize: filter.PageSize,
 		Total:    total,
 	}, nil
+}
+
+// UpdateStatus transitions a transaction to nextStatus inside a single database transaction
+// and returns the updated item alongside the owning customer's user id.
+func (r *PgxRepository) UpdateStatus(
+	ctx context.Context,
+	txID, staffUserID, nextStatus string,
+) (*StaffTransaction, string, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("begin status update tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	const lockQuery = `
+		SELECT t.status, a.user_id::text
+		FROM transactions t
+		JOIN accounts a ON a.id = t.from_account_id
+		WHERE t.id = $1::uuid
+		FOR UPDATE OF t
+	`
+	var currentStatus, ownerUserID string
+	if err := tx.QueryRow(ctx, lockQuery, txID).Scan(&currentStatus, &ownerUserID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, "", ErrTransactionNotFound
+		}
+		return nil, "", fmt.Errorf("lock transaction for status update: %w", err)
+	}
+
+	if currentStatus == nextStatus {
+		return nil, "", ErrStatusConflict
+	}
+
+	const updateQuery = `
+		UPDATE transactions
+		SET status = $1,
+		    reviewed_by = $2::uuid,
+		    reviewed_at = NOW()
+		WHERE id = $3::uuid
+	`
+	if _, err := tx.Exec(ctx, updateQuery, nextStatus, staffUserID, txID); err != nil {
+		return nil, "", fmt.Errorf("update transaction status: %w", err)
+	}
+
+	const selectUpdated = `
+		SELECT t.id::text, t.reference, u.full_name, u.email,
+		       t.beneficiary_name, t.beneficiary_account_number,
+		       t.amount::text, t.status, t.reviewed_at, t.created_at
+		FROM transactions t
+		JOIN accounts a ON a.id = t.from_account_id
+		JOIN users u ON u.id = a.user_id
+		WHERE t.id = $1::uuid
+	`
+	var item StaffTransaction
+	var rawAmount string
+	if err := tx.QueryRow(ctx, selectUpdated, txID).Scan(
+		&item.ID,
+		&item.Reference,
+		&item.CustomerName,
+		&item.CustomerEmail,
+		&item.BeneficiaryName,
+		&item.BeneficiaryAccountNumber,
+		&rawAmount,
+		&item.Status,
+		&item.ReviewedAt,
+		&item.CreatedAt,
+	); err != nil {
+		return nil, "", fmt.Errorf("read updated staff transaction: %w", err)
+	}
+
+	amtPaisa, err := money.ParseDBAmount(rawAmount)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse updated transaction amount: %w", err)
+	}
+	item.Amount = money.FormatPaisa(amtPaisa)
+	item.CreatedAt = item.CreatedAt.UTC()
+	if item.ReviewedAt != nil {
+		utc := item.ReviewedAt.UTC()
+		item.ReviewedAt = &utc
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", fmt.Errorf("commit status update tx: %w", err)
+	}
+
+	return &item, ownerUserID, nil
 }

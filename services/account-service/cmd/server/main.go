@@ -202,6 +202,7 @@ func run() error {
 			sr.Use(httpx.RequireRole("staff", logger))
 
 			sr.Get("/transactions", staffHandler.ListTransactions)
+			sr.Patch("/transactions/{id}/status", staffHandler.UpdateStatus)
 		})
 	})
 
