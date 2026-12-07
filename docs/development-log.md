@@ -355,3 +355,16 @@ No new Go dependency was added, and the frontend was not changed.
 - **Transfer and recovery:** Alice's login returned 200 and a transfer returned 201. The outbox query returned `1|t`; after the indexer fix the index count was 9, the document existed under the transaction ID, and `search-indexer` had current offset 1 and lag 0. With OpenSearch stopped, another transfer returned 201 and `/healthz` returned 200. After restarting OpenSearch, capped retry backoff delayed catch-up beyond the first 40-second check; the next retry indexed the transfer, bringing the count to 10 and lag to 0 without restarting `account-service`.
 - **Poison event and replay:** Produced `not-json` to `transaction-events`. The DLQ consumer read exactly two copies, each with `error:decode event JSON: invalid JSON`, one from each consumer group. A later Alice transfer returned 201, bringing the index count to 11 with both consumer groups at lag 0. Stopped `account-service`, reset `search-indexer` to earliest, restarted it, and verified the index remained at 11 documents with lag 0.
 - **Cleanup:** `docker compose down -v` and removal of the temporary `.env` were run after verification.
+
+## Step 6b: Customer Transaction Search
+
+### Summary
+- Reduced OpenSearch heap in `docker-compose.yml` to `-Xms384m -Xmx384m` while keeping `mem_limit: 1g`.
+- Added `services/account-service/internal/txsearch` with structured OpenSearch query building, PostgreSQL hydration preserving OpenSearch order and enforcing `a.user_id = caller`, and parameterized PostgreSQL fallback search with `EscapeLike`.
+- Wired `GET /api/v1/transactions?q=...` (customer role only, trimmed max 100 chars, 10,000 window cap, `X-Search-Backend` header) and `SEARCH_TIMEOUT` config (default `2s`).
+- Updated `frontend/src/api/transactions.ts` and `frontend/src/views/HistoryView.vue` with a labelled search input, 300ms debounce, clear button, `Searching...` state, URL query sync, page reset on query change, and empty search state.
+
+### Verification Output
+- Go: `go vet ./...`, `go test ./...`, and `go vet -tags integration ./...` passed (including `internal/txsearch` and `internal/transaction` tests).
+- Frontend: `npm run lint`, `npm run type-check`, `npm test -- --run` (7 files, 57 tests), and `npm run build` passed.
+- Full-stack (`/tmp/verify6b.sh`): Blocked because no Docker daemon is running (`unix:///var/run/docker.sock` and `unix:///home/aarogya-ojha/.docker/desktop/docker.sock` do not exist).

@@ -52,3 +52,10 @@
 - Add Redis-backed rate limiting on `POST /api/v1/auth/login` and token revocation or refresh-token rotation if sessions grow longer.
 - Switch from HS256 to RS256/EdDSA with JWKS if multiple microservices need independent stateless token verification.
 - Add DLQ replay tooling, notification read APIs and UI, OpenSearch transaction search, and the staff review workflow.
+
+## Transaction Search (Step 6b)
+
+- Index lag: Newly committed transfers become searchable in OpenSearch after about 1 second (outbox poll interval plus Kafka consumer and OpenSearch refresh).
+- Catch-up lag: After an OpenSearch outage, the Kafka indexer consumer catches up from its last committed offset, so recently created transfers may temporarily miss in OpenSearch until catch-up completes.
+- Result window: Customer search enforces a 10,000 result pagination window (`from + size <= 10000`) and returns `400 VALIDATION_FAILED` beyond that limit.
+- Fallback behavior: PostgreSQL search fallback triggers only when OpenSearch returns an error or exceeds `SEARCH_TIMEOUT` (default 2s), never for empty result sets.
